@@ -446,11 +446,13 @@ title.
 
 ### Replacing original graphics with PNGs
 
-Place the PNGs in the game folder. Techbot tries these names in order for a resource such as `MAN0.DN1`:
+Place replacement images in the game folder's `PNG` directory. Keep all
+replacements directly in that directory. Techbot tries these files in order
+for a resource such as `MAN0.DN1`:
 
-1. `MAN0.DN1.png` (keep the episode extension and append `.png`)
-2. `PNG/DN1/MAN0.png` (one subfolder per episode)
-3. `MAN0.png` (shared across episodes)
+1. `PNG/MAN0.DN1.png` for episode 1. Use `.DN2.png` or `.DN3.png` for episodes 2 and 3.
+2. `PNG/MAN0.png` for an image shared across episodes.
+3. `MAN0.DN1`, the original DOS resource.
 
 Use the original pixel dimensions and tile order. All sheets are laid out left to right, then top to bottom.
 

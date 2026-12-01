@@ -78,11 +78,10 @@ static int nearest_slot(uint32_t argb)
     return best;
 }
 
-/* Accept the original DOS name plus .png, the extractor's episode
- * folders, or an episode-independent PNG with the DOS extension replaced. */
+/* Use the episode-specific PNG first, then the shared PNG, in PNG/. */
 static unsigned char *resource_png(const char *name, int width, int height)
 {
-    char upper[24], paths[3][32];
+    char upper[24], paths[2][32];
     size_t len = strlen(name), stem;
     int i;
     if (len < 5 || len >= sizeof upper) return NULL;
@@ -95,10 +94,9 @@ static unsigned char *resource_png(const char *name, int width, int height)
     if (strncmp(upper + stem, ".DN", 3) || upper[len - 1] < '1' || upper[len - 1] > '3')
         return NULL;
 
-    snprintf(paths[0], sizeof paths[0], "%s.png", upper);
-    snprintf(paths[1], sizeof paths[1], "PNG/%s/%.*s.png", upper + stem + 1, (int)stem, upper);
-    snprintf(paths[2], sizeof paths[2], "%.*s.png", (int)stem, upper);
-    for (i = 0; i < 3; i++) {
+    snprintf(paths[0], sizeof paths[0], "PNG/%s.png", upper);
+    snprintf(paths[1], sizeof paths[1], "PNG/%.*s.png", (int)stem, upper);
+    for (i = 0; i < 2; i++) {
         int w, h, components;
         unsigned char *pixels = NULL;
         FILE *f = fopen(game_path(paths[i]), "rb");
