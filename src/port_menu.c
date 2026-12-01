@@ -21,12 +21,16 @@ static const uint16_t cursor_frames[4] = { 0x3520, 0x35C0, 0x3660, 0x3700 };
 
 /* ---- the 8x8 cell under the cursor, saved so moving it restores the box */
 static uint8_t cell[4][8];
+static ArtPixel cell_color[8][8];
 static int cell_col, cell_y;
 static void cell_save(int col, int y)
 {
     uint16_t base = ega_draw_page ? 0x2000 : 0;
     int p, r;
     cell_col = col; cell_y = y;
+    if (art_has_color)
+        for (r = 0; r < 8; r++)
+            memcpy(cell_color[r], art_vram + (size_t)(uint16_t)(base + (y + r) * 40 + col) * 8, sizeof cell_color[r]);
     for (p = 0; p < 4; p++)
         for (r = 0; r < 8; r++) cell[p][r] = ega_planes[p][(uint16_t)(base + (y + r) * 40 + col)];
 }
@@ -34,6 +38,9 @@ static void cell_restore(void)
 {
     uint16_t base = ega_draw_page ? 0x2000 : 0;
     int p, r;
+    if (art_has_color)
+        for (r = 0; r < 8; r++)
+            memcpy(art_vram + (size_t)(uint16_t)(base + (cell_y + r) * 40 + cell_col) * 8, cell_color[r], sizeof cell_color[r]);
     for (p = 0; p < 4; p++)
         for (r = 0; r < 8; r++) ega_planes[p][(uint16_t)(base + (cell_y + r) * 40 + cell_col)] = cell[p][r];
 }

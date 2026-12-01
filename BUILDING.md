@@ -461,8 +461,13 @@ Use the original pixel dimensions and tile order. All sheets are laid out left t
 | `FONT*` | 80×40 | 10 columns × 5 rows of 8×8 glyphs |
 | `ANIM*`, `BACK*`, `BORDER`, `MAN*`, `NUMBERS`, `OBJECT*`, `SOLID*` | 160×80 | 10 columns × 5 rows of 16×16 tiles. Leave the unused cells at the end of `BORDER` and `NUMBERS` blank. |
 
-Techbot maps the PNG colors to the nearest of the game's 16 EGA colors.
-For masked sprites and glyphs, alpha values below 128 are transparent.
+In Enhanced mode, PNG replacements retain their full RGB colors in both
+Classic and Wide aspects. Masked sprites and glyphs blend using PNG alpha.
+Tiles and pictures drawn as opaque by the game remain opaque. Palette effects
+such as fades and flashes follow each pixel's nearest EGA color slot.
+
+Original mode displays replacements using the 16-color EGA palette and treats
+alpha below 128 as transparent.
 If no matching PNG can be read at the expected size, Techbot uses the DOS
 resource. Valid PNG replacements also take priority over the corresponding
 `widescreen/` artwork. Restart the game after changing a PNG.

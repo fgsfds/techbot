@@ -504,7 +504,7 @@ static SDL_Rect cover_src(const Art *a, double area_aspect)
  * used when the second one is replacement art).  Two backdrops: each is drawn
  * into its own layer, multiplied by a mask of where it shows (MOD), and the
  * two layers are added - plain blend modes every renderer supports. */
-static void draw_backdrops(const SDL_Rect *bd, int w, const uint8_t *idx)
+static void draw_backdrops(const SDL_Rect *bd, int w, const ArtPixel *frame)
 {
     static uint32_t mpix[2][MAX_W * 200];
     SDL_Texture *t[2], *prev;
@@ -532,7 +532,7 @@ static void draw_backdrops(const SDL_Rect *bd, int w, const uint8_t *idx)
     }
     for (y = 0; y < ph; y++)
         for (x = 0; x < pw; x++) {
-            uint8_t c = idx[(y0 + y) * w + x0 + x];
+            uint8_t c = (uint8_t)frame[(y0 + y) * w + x0 + x];
             mpix[0][y * pw + x] = c == 16 ? 0xFFFFFFFFu : 0xFF000000u;
             mpix[1][y * pw + x] = c == 17 ? 0xFFFFFFFFu : 0xFF000000u;
         }
@@ -625,21 +625,20 @@ static void clear_outside(void)
     SDL_RenderClear(ren);
 }
 
-static void show_indexed(const uint8_t *idx, int w, const uint8_t *backdrop)
+static void show_frame(const ArtPixel *frame, int w, const ArtPixel *backdrop)
 {
     static uint32_t pix[MAX_W * 200], bpix[208 * 160];
-    uint32_t pal[17];
+    uint32_t pal[16];
     SDL_Rect src = { 0, 0, w, 200 };
     Layout L = layout(w);
     int i;
     present_started = SDL_GetPerformanceCounter();
     present_pending = 0;
     for (i = 0; i < 16; i++) pal[i] = 0xFF000000u | ega_rgb(ega_palette[i]);
-    pal[16] = 0;                                   /* transparent: backdrop shows */
-    for (i = 0; i < w * 200; i++) pix[i] = idx[i] >= 16 ? 0 : pal[idx[i]];   /* 16, 17: backdrops / picture art */
+    for (i = 0; i < w * 200; i++) pix[i] = art_resolve(frame[i], pal);
     SDL_UpdateTexture(tex, &src, pix, w * 4);
     if (backdrop) {
-        for (i = 0; i < 208 * 160; i++) bpix[i] = pal[backdrop[i] & 15];
+        for (i = 0; i < 208 * 160; i++) bpix[i] = art_resolve(backdrop[i], pal);
         SDL_UpdateTexture(bdtex, NULL, bpix, 208 * 4);
     }
     {
@@ -673,7 +672,7 @@ static void show_indexed(const uint8_t *idx, int w, const uint8_t *backdrop)
                     int x0, y0, pw, ph;
                     play_rect(w, &x0, &y0, &pw, &ph);
                     bd.x = x0 * kx; bd.y = y0 * ky; bd.w = pw * kx; bd.h = ph * ky;
-                    draw_backdrops(&bd, w, idx);
+                    draw_backdrops(&bd, w, frame);
                 }
                 SDL_RenderCopy(ren, tex, &src, &area);
                 SDL_SetRenderTarget(ren, NULL);
@@ -691,7 +690,7 @@ static void show_indexed(const uint8_t *idx, int w, const uint8_t *backdrop)
                 play_rect(w, &x0, &y0, &pw, &ph);
                 bd.x = L.dst.x + (int)(x0 * L.px + 0.5); bd.y = L.dst.y + (int)(y0 * L.py + 0.5);
                 bd.w = (int)(pw * L.px + 0.5);           bd.h = (int)(ph * L.py + 0.5);
-                draw_backdrops(&bd, w, idx);
+                draw_backdrops(&bd, w, frame);
             }
             SDL_RenderCopy(ren, tex, &src, &L.dst);
         }
@@ -716,9 +715,12 @@ static void show_indexed(const uint8_t *idx, int w, const uint8_t *backdrop)
 }
 
 /* widescreen picture (composed by port_render.c), shown with the stretched backdrop */
+static int color_enabled(void) { return cfg.mode == MODE_ENHANCED && art_has_color; }
+
 static int compose_wide(double alpha, int overlay)
 {
-    static uint8_t out[MAX_W * 200], bd[208 * 160];
+    static ArtPixel out[MAX_W * 200], bd[208 * 160];
+    int color = color_enabled();
     int w = wide_width();
     if ((w <= 320 && !want_imm()) || !(dl_frame_ready() || port_level_intro)) return 0;
     if (dl_view_w != play_w(w) || dl_immersive != want_imm() || (want_imm() && dl_view_h != imm_h())) update_view();
@@ -726,10 +728,10 @@ static int compose_wide(double alpha, int overlay)
     bd_art[0] = art_get(art_backdrop_name(0), ART_BACKDROP);
     bd_art[1] = art_get(art_backdrop_name(1), ART_BACKDROP);
     dl_ext_bd2 = bd_art[1] != NULL;
-    if (!dl_compose_wide(alpha, overlay, out, w)) return 0;
+    if (!dl_compose_wide_color(alpha, overlay, out, w, color)) return 0;
     out_w = w;
-    dl_backdrop(bd);
-    show_indexed(out, w, bd);
+    dl_backdrop(bd, color);
+    show_frame(out, w, bd);
     return 1;
 }
 
@@ -759,14 +761,14 @@ static int too_early(void)
  * by colour: a menu pixel that happens to match the picture beneath it would
  * otherwise let the art through.)  Tracked per screen byte (8 pixels): the
  * game's boxes and text sit on byte columns. */
-static int picture_with_art(uint8_t *idx)
+static int picture_with_art(ArtPixel *frame)
 {
     int i;
     pic_art = NULL;
     if (!want_wide() || port_in_play || port_picture < 0 || port_picture > 4) return 0;
     if (ega_display_page != 0) return 0;
     if (!(pic_art = art_get(picture_name(port_picture), ART_PICTURE))) return 0;
-    for (i = 0; i < 64000; i++) if (!ega_written[i >> 3]) idx[i] = 16;
+    for (i = 0; i < 64000; i++) if (!ega_written[i >> 3]) frame[i] = 16;
     return 1;
 }
 
@@ -782,27 +784,28 @@ static int hold_wide(void)
 /* a text page (Ordering information, the instructions, the story pages) in
  * widescreen: its tile carries on across the whole width, in step with the
  * page's own tiling, instead of black bars at the sides */
-static int text_page_wide(const uint8_t *page)
+static int text_page_wide(const ArtPixel *page)
 {
-    static uint8_t out[MAX_W * 200];
-    uint8_t t[256];
+    static ArtPixel out[MAX_W * 200];
+    ArtPixel tile[16][16];
     int w = wide_width(), off, x, y;
     if (!want_wide() || port_in_play || port_text_tile < 0 || w <= 320 || ega_display_page != 0) return 0;
-    ed_tile((uint16_t)port_text_tile, t);
+    for (y = 0; y < 16; y++)
+        for (x = 0; x < 16; x++) tile[y][x] = dl_tile_pixel((uint16_t)port_text_tile, x, y, color_enabled());
     off = (w - 320) / 2;
     for (y = 0; y < 200; y++)
         for (x = 0; x < w; x++) {
             int px = x - off;
-            out[y * w + x] = px >= 0 && px < 320 ? page[y * 320 + px] : t[(y & 15) * 16 + (((px % 16) + 16) & 15)];
+            out[y * w + x] = px >= 0 && px < 320 ? page[y * 320 + px] : tile[y & 15][((px % 16) + 16) & 15];
         }
     out_w = w;
-    show_indexed(out, w, NULL);
+    show_frame(out, w, NULL);
     return 1;
 }
 
 void pf_present(void)
 {
-    static uint8_t idx[320 * 200];
+    static ArtPixel frame[320 * 200];
 #ifdef PF_SDL_EMBED
     if (!embed_live) return;
 #endif
@@ -810,10 +813,10 @@ void pf_present(void)
     if (compose_wide(1.0, 1)) return;
     if (hold_wide()) return;
     out_w = 320;
-    ega_present_indexed(idx, ega_display_page);
-    if (text_page_wide(idx)) return;
-    picture_with_art(idx);
-    show_indexed(idx, 320, NULL);
+    art_present(frame, ega_display_page, color_enabled());
+    if (text_page_wide(frame)) return;
+    picture_with_art(frame);
+    show_frame(frame, 320, NULL);
     pic_art = NULL;
 }
 
@@ -831,7 +834,7 @@ static uint64_t present_period(void)
 }
 static void present_smooth(uint64_t now)
 {
-    static uint8_t idx[320 * 200];
+    static ArtPixel frame[320 * 200];
     /* the glide is timed so that the last refresh before the next update
      * lands on the end position (one refresh period short of the full step);
      * otherwise the last 10-20% of every step would be skipped as a jump */
@@ -843,10 +846,10 @@ static void present_smooth(uint64_t now)
     if (!cfg.smooth) alpha = 1.0;
     if (compose_wide(alpha, 0)) return;
     if (hold_wide()) return;
-    ega_present_indexed(idx, ega_display_page);
-    if (!dl_render(alpha, idx)) { pf_present(); return; }
+    art_present(frame, ega_display_page, color_enabled());
+    if (!dl_render_color(alpha, frame, color_enabled())) { pf_present(); return; }
     out_w = 320;
-    show_indexed(idx, 320, NULL);
+    show_frame(frame, 320, NULL);
 }
 
 /* ------------------------------------------------------------ timing:

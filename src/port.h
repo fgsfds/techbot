@@ -7,7 +7,29 @@
  */
 #ifndef DN1_PORT_H
 #define DN1_PORT_H
+#include <stddef.h>
 #include <stdint.h>
+
+/* A pixel is either a palette index (0..17), or PNG ARGB plus its nearest
+ * EGA slot for palette effects. The low byte still identifies the backdrop
+ * beneath a translucent pixel in the widescreen compositor. */
+typedef uint64_t ArtPixel;
+#define ART_VRAM_PIXELS (0x10000u * 8)
+extern int art_has_color;
+extern ArtPixel art_vram[ART_VRAM_PIXELS], art_latch[8];
+extern ArtPixel *art_screens[5];
+void art_reset_resources(void);
+const ArtPixel *art_sprite_pixels(const uint8_t *src, int bytes);
+void art_set_sprite_pixels(const uint8_t *dst, int bytes, ArtPixel *pixels);
+ArtPixel art_over(ArtPixel src, ArtPixel dst, int opaque);
+uint32_t art_resolve(ArtPixel pixel, const uint32_t palette[16]);
+void art_present(ArtPixel *out, int page, int color);
+void art_clear_legacy_state(void);
+static inline ArtPixel art_vram_pixel(uint16_t off, int bit, int slot)
+{
+    ArtPixel pixel = art_vram[(size_t)off * 8 + bit];
+    return pixel ? pixel : (ArtPixel)slot;
+}
 
 /* ---------------------------------------------------------------- settings
  * Stored in TECHBOT.CFG in the game folder (plain "key = value" lines), so
@@ -265,6 +287,7 @@ void port_switch_pack(const char *path); /* main.c: saves, then that */
 int  ui_pick_pack(int x);                /* port_options.c: the CUSTOM LEVEL list; 1 if a pack is open to play */
 extern int pack_finished;                /* the pack's last level was left by its exit */
 void pack_ending(void);                  /* frontend.c: the ending PACK.INI names */
+void load_level_backdrops(int level);
 void load_tiles_mem(const uint8_t *data, long len, uint16_t vram, int bytes);   /* files.c */
 /* (Shrapnel) a level's backdrops A and B in place of its slot's: a game file
  * by name, or a backdrop file's bytes (data, len); none set = the slot's */
@@ -385,15 +408,17 @@ unsigned dl_serial(void);                  /* changes at every captured frame   
 /* redraw the play window of a 320x200 indexed image at 'alpha' (0 = previous
  * frame, 1 = current); returns 0 when the exact frame should be shown */
 int  dl_render(double alpha, uint8_t *idx);
+int  dl_render_color(double alpha, ArtPixel *out, int color);
 /* widescreen: render the play area (dl_view_w x 160) into a buffer of 'stride'
  * pixels per row starting at its top-left; backdrop-1 pixels are written as
  * index 16 (the platform layer stretches the backdrop separately).  Returns 0
  * if there is no frame, 1 if drawn, 3 if drawn and the frame had a dialog
  * (the caller then overlays the original view from EGA memory). */
-int  dl_render_wide(double alpha, uint8_t *dst, int stride);
+ArtPixel dl_tile_pixel(uint16_t off, int x, int y, int color);
 /* the level backdrop as 208x160 indices (cache 4000h), for stretching */
-void dl_backdrop(uint8_t *out208x160);
+void dl_backdrop(ArtPixel *out, int color);
 int  dl_compose_wide(double alpha, int overlay, uint8_t *out, int w);
+int  dl_compose_wide_color(double alpha, int overlay, ArtPixel *out, int w, int color);
 int  dl_active(void);
 /* smooth motion draws the play screen itself: the just-finished frame (or
  * the one being recorded) is clean and can be shown interpolated */
@@ -424,7 +449,7 @@ int  dl_frame_ready(void);                /* a recorded frame exists to compose 
 /* ---------------------------------------------------------------- Immersive HUD
  * port_hud.c: the slim bar along the bottom of an Immersive picture, filled
  * from the original status panel in EGA memory ('base': the 320x200 page) */
-void hud_draw(uint8_t *out, int w, const uint8_t *base);
+void hud_draw(ArtPixel *out, int w, const ArtPixel *base, int color);
 int  hud_bar_top(void);                   /* first picture row the bar covers */
 void dl_display_flipped(void);            /* ega.c: the page on screen changed */
 
@@ -453,8 +478,8 @@ const char *port_log_path(void);
  * port_art.c: PNGs in <game folder>/widescreen/, named after an original
  * picture or backdrop file + ".png", shown instead in Enhanced widescreen. */
 enum { ART_PICTURE = 0, ART_BACKDROP = 1 };
-int art_picture_planes(const char *name, uint8_t *planes);
-uint8_t *art_tile_planes(const char *name, int backdrop, int *size);  /* caller frees */
+int art_picture_planes(const char *name, uint8_t *planes, ArtPixel **color);
+uint8_t *art_tile_planes(const char *name, int backdrop, int *size, ArtPixel **color);  /* caller frees */
 typedef struct {
     int w, h;                    /* art size in pixels                              */
     int game_pixels;             /* height a multiple of 200/160: 1.2x-tall pixels  */

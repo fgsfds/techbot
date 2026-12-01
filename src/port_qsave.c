@@ -125,6 +125,9 @@ int port_qs_info(int *lvl_index, long *sc)
  * the snapshot before the first frame of play (see play_level_loop) */
 int port_resume_qs;
 
+/* Optional trailer. Older quicksaves end after the EGA registers. */
+static const char color_magic[4] = { 'R', 'G', 'B', '1' };
+
 void port_quicksave(void)
 {
     const StateVar *v;
@@ -149,6 +152,11 @@ void port_quicksave(void)
     for (i = 0; i < 4; i++) fwrite(ega_planes[i], 0x10000, 1, f);
     ega_regs_get(regs);
     fwrite(regs, ega_regs_size(), 1, f);
+    if (art_has_color) {
+        fwrite(color_magic, sizeof color_magic, 1, f);
+        fwrite(art_vram, sizeof art_vram, 1, f);
+        fwrite(art_latch, sizeof art_latch, 1, f);
+    }
     i = ferror(f);
     fclose(f);
     message(i ? "Could not save!" : "Game saved.");
@@ -158,6 +166,7 @@ int port_quickload(void)
 {
     const StateVar *v;
     uint8_t regs[64], idx[100], *globals, *arena, *planes;
+    ArtPixel *colors = NULL, color_latch[8];
     char m[8];
     size_t gsz = globals_size(), off;
     uint16_t sp;
@@ -177,6 +186,15 @@ int port_quickload(void)
     if (ok) { int lo = fgetc(f), hi = fgetc(f), s = fgetc(f); ok = s != EOF; sp = (uint16_t)(lo | (hi << 8)); shot = (uint8_t)s; }
     ok = ok && fread(arena, heap_arena_size, 1, f) == 1 && fread(planes, 4 * 0x10000, 1, f) == 1 &&
          fread(regs, ega_regs_size(), 1, f) == 1;
+    if (ok) {
+        size_t trailer = fread(m, 1, sizeof color_magic, f);
+        ok = trailer == 0 ? !ferror(f) : trailer == sizeof color_magic && !memcmp(m, color_magic, sizeof color_magic);
+        if (ok && trailer) {
+            colors = (ArtPixel *)malloc(sizeof art_vram);
+            ok = colors && fread(colors, sizeof art_vram, 1, f) == 1 &&
+                 fread(color_latch, sizeof color_latch, 1, f) == 1;
+        }
+    }
     for (i = 0; ok && i < 100; i++) if (idx[i] != 0xFF && idx[i] >= N_ACTORS) ok = 0;
     fclose(f);
     if (ok) {
@@ -185,6 +203,15 @@ int port_quickload(void)
         sound_set_pos(sp);
         player_shot_pass = shot;
         memcpy(heap_arena, arena, heap_arena_size);
+        if (colors) {
+            memcpy(art_vram, colors, sizeof art_vram);
+            memcpy(art_latch, color_latch, sizeof art_latch);
+            art_has_color = 1;
+        } else {
+            if (art_has_color) art_clear_legacy_state();
+            /* Recover artwork for the saved level, then restore the saved EGA bytes. */
+            load_level_backdrops(level_index & ~1);
+        }
         for (i = 0; i < 4; i++) memcpy(ega_planes[i], planes + i * 0x10000, 0x10000);
         ega_regs_set(regs);
         pf_speaker(0);
@@ -194,7 +221,7 @@ int port_quickload(void)
         dl_reset();
         shots_spent_clear();             /* spent shots are not part of the snapshot */
     }
-    free(globals); free(arena); free(planes);
+    free(globals); free(arena); free(planes); free(colors);
     message(ok ? "Game loaded." : "Quicksave unusable.");
     return ok;
 }

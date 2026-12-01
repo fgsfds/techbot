@@ -303,6 +303,26 @@ static void read_map(const char *name)
 /* 0097:10FB  load a tile file into the VRAM tile cache at A000:4000+vram */
 int  load_tiles(const char *name, uint16_t vram, int bytes);   /* files.c */
 
+void load_level_backdrops(int level)
+{
+    /* (port) a backdrop of the editor's or of a pack's own choosing: a game
+     * file (of any episode) or a picture of its own; a file the game folder
+     * doesn't hold falls back to the slot's stock one */
+    int k;
+    for (k = 0; k < 2; k++) {
+        uint16_t at = k ? 0x8100 : 0x4000;
+        const char *bn = NULL;
+        const uint8_t *d = NULL;
+        long n = 0;
+        if (port_drop[k].data || port_drop[k].name[0]) { d = port_drop[k].data; n = port_drop[k].len; bn = port_drop[k].name; }
+        else if (pack.on) bn = pack_backdrop(level, k, &d, &n);
+        else bn = patch_backdrop(k, &d, &n);   /* (port) a patch's */
+        if (d) load_tiles_mem(d, n, at, 0x5140);
+        else if (!bn || !load_tiles(bn, at, 0x5140))
+            load_tiles(ds_farstr((uint16_t)(0xB47 + (level + k) * 4)), at, 0x5140);
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* 0097:E3E0  reset per-level state, load map + backdrop, spawn actors */
 /* ------------------------------------------------------------------ */
@@ -356,24 +376,7 @@ void load_level(const char *name)
 
     read_map(name);
     WRITE_MODE_NORMAL();
-    if (level_index % 2 == 0) {
-        /* (port) a backdrop of the editor's or of a pack's own choosing: a game
-         * file (of any episode) or a picture of its own; a file the game folder
-         * doesn't hold falls back to the slot's stock one */
-        int k;
-        for (k = 0; k < 2; k++) {
-            uint16_t at = k ? 0x8100 : 0x4000;
-            const char *bn = NULL;
-            const uint8_t *d = NULL;
-            long n = 0;
-            if (port_drop[k].data || port_drop[k].name[0]) { d = port_drop[k].data; n = port_drop[k].len; bn = port_drop[k].name; }
-            else if (pack.on) bn = pack_backdrop(level_index, k, &d, &n);
-            else bn = patch_backdrop(k, &d, &n);   /* (port) a patch's */
-            if (d) load_tiles_mem(d, n, at, 0x5140);
-            else if (!bn || !load_tiles(bn, at, 0x5140))
-                load_tiles(ds_farstr((uint16_t)(0xB47 + (level_index + k) * 4)), at, 0x5140);
-        }
-    }
+    if (level_index % 2 == 0) load_level_backdrops(level_index);
     if (level_index % 2 == 0) {
         bonus_d247 = 1;
         bonus_5312 = 0;

@@ -397,39 +397,41 @@ void dl_end_frame(void)
 }
 
 /* ---------------------------------------------------------------- drawing */
-static uint8_t winbuf[ABOVE + VIEW_HMAX][VIEW_MAX];
+static ArtPixel winbuf[ABOVE + VIEW_HMAX][VIEW_MAX];
 #define win (winbuf + ABOVE)        /* win[y], y from -ABOVE (above the window) */
 static int view_w = WIN_W;          /* width being drawn                        */
+static int view_color;             /* preserve PNG colors in presentation */
 static int view_h = WIN_H;          /* height being drawn                       */
 static int wide_backdrop;           /* backdrop-1 pixels left as index 16       */
 
 /* a + (b - a) * t, rounded to the nearest pixel the same way in both directions */
 static int lerp_px(int a, int b, double t) { return (int)floor(a + (b - a) * t + 0.5); }
 
-static int tile_pixel(uint16_t off, int x, int y)
+ArtPixel dl_tile_pixel(uint16_t off, int x, int y, int color)
 {
     uint16_t o = (uint16_t)(0x4000 + off + y * 2 + (x >> 3));
     int s = 7 - (x & 7);
-    return ((ega_planes[0][o] >> s) & 1) | (((ega_planes[1][o] >> s) & 1) << 1) |
-           (((ega_planes[2][o] >> s) & 1) << 2) | (((ega_planes[3][o] >> s) & 1) << 3);
+    int slot = ((ega_planes[0][o] >> s) & 1) | (((ega_planes[1][o] >> s) & 1) << 1) |
+               (((ega_planes[2][o] >> s) & 1) << 2) | (((ega_planes[3][o] >> s) & 1) << 3);
+    return color ? art_vram_pixel(o, x & 7, slot) : (ArtPixel)slot;
 }
 
 /* backdrop pixel at play-area position (px,py): fixed to the screen, 13 x 10
  * tiles; a wider (taller) area stretches it to fill */
-static int backdrop_pixel(uint16_t cache, int px, int py)
+static ArtPixel backdrop_pixel(uint16_t cache, int px, int py)
 {
     int bx = view_w == WIN_W ? px : px * WIN_W / view_w, by;
     if (py < 0) py += view_h;                 /* above the window (reflections only) */
     by = view_h == WIN_H ? py : py * WIN_H / view_h;
-    return tile_pixel((uint16_t)(cache + (((by >> 4) * 13 + (bx >> 4)) << 5)), bx & 15, by & 15);
+    return dl_tile_pixel((uint16_t)(cache + (((by >> 4) * 13 + (bx >> 4)) << 5)), bx & 15, by & 15, view_color);
 }
 
-void dl_backdrop(uint8_t *out)
+void dl_backdrop(ArtPixel *out, int color)
 {
     int x, y;
     for (y = 0; y < WIN_H; y++)
         for (x = 0; x < WIN_W; x++)
-            out[y * WIN_W + x] = (uint8_t)tile_pixel((uint16_t)(0x4000 + (((y >> 4) * 13 + (x >> 4)) << 5)), x & 15, y & 15);
+            out[y * WIN_W + x] = dl_tile_pixel((uint16_t)(0x4000 + (((y >> 4) * 13 + (x >> 4)) << 5)), x & 15, y & 15, color);
 }
 
 static void draw_map(const Frame *f, int cx, int cy)
@@ -443,26 +445,41 @@ static void draw_map(const Frame *f, int cx, int cy)
             if (c <= 0x20) {
                 if (c != 0x20 && wide_backdrop) win[py][px] = 16;   /* stretched by the platform layer */
                 else if (c == 0x20 && wide_backdrop && dl_ext_bd2) win[py][px] = 17;   /* replacement art */
-                else win[py][px] = (uint8_t)backdrop_pixel(c == 0x20 ? 0x8100 : 0x4000, px, py);
+                else win[py][px] = backdrop_pixel(c == 0x20 ? 0x8100 : 0x4000, px, py);
             } else {
                 uint16_t t = c < 0x5E0 ? (uint16_t)(c + f->anim) : c;
-                win[py][px] = (uint8_t)tile_pixel(t, wx & 15, wy & 15);
+                win[py][px] = dl_tile_pixel(t, wx & 15, wy & 15, view_color);
             }
         }
     }
 }
 
-static void plot(int x, int y, int c) { if (x >= 0 && x < view_w && y >= -ABOVE && y < view_h) win[y][x] = (uint8_t)c; }
+static int view_contains(int x, int y)
+{
+    return x >= 0 && x < view_w && y >= -ABOVE && y < view_h;
+}
+
+static void plot(int x, int y, ArtPixel pixel)
+{
+    if (view_contains(x, y)) win[y][x] = pixel;
+}
 
 /* 5-byte groups per 8 pixels: mask (1 = opaque), then planes 0..3 */
 static void draw_masked(const uint8_t *src, int bytes_w, int rows, int x, int y, int opaque)
 {
     int r, b, bit;
+    const ArtPixel *color = view_color ? art_sprite_pixels(src, bytes_w * rows * 5) : NULL;
     for (r = 0; r < rows; r++)
         for (b = 0; b < bytes_w; b++) {
             const uint8_t *g = src + (r * bytes_w + b) * 5;
             for (bit = 0; bit < 8; bit++) {
                 int s = 7 - bit;
+                if (color) {
+                    int px = x + b * 8 + bit, py = y + r;
+                    if (view_contains(px, py))
+                        win[py][px] = art_over(color[(r * bytes_w + b) * 8 + bit], win[py][px], opaque);
+                    continue;
+                }
                 if (!opaque && !((g[0] >> s) & 1)) continue;
                 plot(x + b * 8 + bit, y + r,
                      ((g[1] >> s) & 1) | (((g[2] >> s) & 1) << 1) | (((g[3] >> s) & 1) << 2) | (((g[4] >> s) & 1) << 3));
@@ -473,7 +490,7 @@ static void draw_masked(const uint8_t *src, int bytes_w, int rows, int x, int y,
 static void draw_tile_at(uint16_t t, int x, int y)
 {
     int r, c;
-    for (r = 0; r < 16; r++) for (c = 0; c < 16; c++) plot(x + c, y + r, tile_pixel(t, c, r));
+    for (r = 0; r < 16; r++) for (c = 0; c < 16; c++) plot(x + c, y + r, dl_tile_pixel(t, c, r, view_color));
 }
 
 /* the mirror floor: line y+2+k receives line y-1-back-2k (16 px wide).
@@ -550,12 +567,12 @@ static int can_glide(double alpha)
     return 1;
 }
 
-int dl_render(double alpha, uint8_t *idx)
+int dl_render_color(double alpha, ArtPixel *out, int color)
 {
     int y;
     if (!smooth_on() || !cur->valid || cur->dirty) return 0;
     if (alpha < 0) alpha = 0;
-    view_w = WIN_W; view_h = WIN_H; wide_backdrop = 0;
+    view_w = WIN_W; view_h = WIN_H; wide_backdrop = 0; view_color = color;
     if (!can_glide(alpha)) {
         /* show the exact frame - unless it has a mirror reflecting from above
          * the window, which the port draws differently: switching between the
@@ -563,23 +580,33 @@ int dl_render(double alpha, uint8_t *idx)
         if (!cur->mirror_top || direct || dlgd || cur->dirty) return 0;
         render_view(1.0, 0);
     } else render_view(alpha, 1);
-    for (y = 0; y < WIN_H; y++) memcpy(idx + (WIN_Y0 + y) * 320 + WIN_X0, win[y], WIN_W);
+    for (y = 0; y < WIN_H; y++) memcpy(out + (WIN_Y0 + y) * 320 + WIN_X0, win[y], WIN_W * sizeof *out);
     return 1;
 }
 
-int dl_render_wide(double alpha, uint8_t *dst, int stride)
+int dl_render(double alpha, uint8_t *idx)
+{
+    static ArtPixel out[320 * 200];
+    int x, y;
+    if (!dl_render_color(alpha, out, 0)) return 0;
+    for (y = WIN_Y0; y < WIN_Y0 + WIN_H; y++)
+        for (x = WIN_X0; x < WIN_X0 + WIN_W; x++) idx[y * 320 + x] = (uint8_t)out[y * 320 + x];
+    return 1;
+}
+
+static int render_wide(double alpha, ArtPixel *dst, int stride, int color)
 {
     int y;
     Frame *f = view_frame();
     if (!dl_active() || !f) return 0;
     if (alpha < 0) alpha = 0;
-    view_w = dl_view_w; view_h = dl_view_h; wide_backdrop = 1;
+    view_w = dl_view_w; view_h = dl_view_h; wide_backdrop = 1; view_color = color;
     if (f == cur) render_view(alpha, can_glide(alpha));
     else {                                       /* first frame: no previous one to glide from */
         Frame *save = cur;
         cur = f; render_view(1.0, 0); cur = save;
     }
-    for (y = 0; y < view_h; y++) memcpy(dst + y * stride, win[y], (size_t)view_w);
+    for (y = 0; y < view_h; y++) memcpy(dst + y * stride, win[y], (size_t)view_w * sizeof *dst);
     view_w = WIN_W; view_h = WIN_H; wide_backdrop = 0;
     return f->dirty ? 3 : 1;
 }
@@ -667,37 +694,37 @@ int dl_wide_shown;                  /* a wide frame was shown since the play scr
 /* the Immersive HUD bar; with a play area shorter than the picture
  * (Immersive Alt) the band below it is black (palette slot 0, as the
  * original's own black - it takes part in fades and flashes the same way) */
-static void hud_band(uint8_t *out, int w, const uint8_t *base)
+static void hud_band(ArtPixel *out, int w, const ArtPixel *base, int color)
 {
     if (cfg.hud == HUD_OFF) return;
-    if (dl_view_h < 200) memset(out + dl_view_h * w, 0, (size_t)((200 - dl_view_h) * w));
-    hud_draw(out, w, base);
+    if (dl_view_h < 200) memset(out + dl_view_h * w, 0, (size_t)((200 - dl_view_h) * w) * sizeof *out);
+    hud_draw(out, w, base, color);
 }
 
-int dl_compose_wide(double alpha, int overlay, uint8_t *out, int w)
+int dl_compose_wide_color(double alpha, int overlay, ArtPixel *out, int w, int color)
 {
-    static uint8_t base[320 * 200];
+    static ArtPixel base[320 * 200];
     int wp = dl_immersive ? w : w - 112, x, y, r, intro = 0;
     int px0 = dl_play_x0(), py0 = dl_play_y0(), ph = dl_view_h;
     if (wp != dl_view_w) return 0;
     if (dl_frame_ready()) port_level_intro = 0;          /* the level is drawn: the usual way */
     else if (port_level_intro && dl_active() && dl_wide) intro = 1;
     else return 0;
-    ega_present_indexed(base, ega_display_page);
+    art_present(base, ega_display_page, color);
     if (!dl_immersive)                  /* immersive: no border, no status panel */
     for (y = 0; y < 200; y++) {
-        uint8_t *o = out + y * w, *b = base + y * 320;
-        memcpy(o, b, 16);
-        memcpy(o + w - 96, b + 224, 96);
+        ArtPixel *o = out + y * w, *b = base + y * 320;
+        memcpy(o, b, 16 * sizeof *out);
+        memcpy(o + w - 96, b + 224, 96 * sizeof *out);
         if (y < 16) {
             for (x = 16; x < 16 + wp; x++) o[x] = b[192 + ((x - 16) & 15)];
-            memcpy(o + 16, b + 16, 64);
-            memcpy(o + 16 + wp - 16, b + 208, 16);
+            memcpy(o + 16, b + 16, 64 * sizeof *out);
+            memcpy(o + 16 + wp - 16, b + 208, 16 * sizeof *out);
         } else if (y >= 176) {
             for (x = 16; x < 16 + wp; x++) o[x] = b[32 + ((x - 16) & 15)];
-            memcpy(o + 16, b + 16, 16);
-            memcpy(o + 16 + wp - 16, b + 208, 16);
-            memcpy(o + 16 + wp / 2 - 32, b + 88, 64);
+            memcpy(o + 16, b + 16, 16 * sizeof *out);
+            memcpy(o + 16 + wp - 16, b + 208, 16 * sizeof *out);
+            memcpy(o + 16 + wp / 2 - 32, b + 88, 64 * sizeof *out);
         }
     }
     /* the original window centred in the play area: where screen-fixed things
@@ -708,13 +735,13 @@ int dl_compose_wide(double alpha, int overlay, uint8_t *out, int w)
         /* before the level's first frame: the play area is still empty
          * (black, as in the original) apart from what the game drew in its
          * window - the "Get ready" box - which goes in the middle */
-        for (y = 0; y < ph; y++) memset(out + (py0 + y) * w + px0, 0, (size_t)wp);
+        for (y = 0; y < ph; y++) memset(out + (py0 + y) * w + px0, 0, (size_t)wp * sizeof *out);
         for (y = 0; y < WIN_H; y++)
-            memcpy(out + (ocy + y) * w + ocx, base + (WIN_Y0 + y) * 320 + WIN_X0, WIN_W);
-        if (dl_immersive) hud_band(out, w, base);     /* (the panel shows during "Get ready" too) */
+            memcpy(out + (ocy + y) * w + ocx, base + (WIN_Y0 + y) * 320 + WIN_X0, WIN_W * sizeof *out);
+        if (dl_immersive) hud_band(out, w, base, color);     /* (the panel shows during "Get ready" too) */
         return 1;
     }
-    r = dl_render_wide(alpha, out + py0 * w + px0, w);
+    r = render_wide(alpha, out + py0 * w + px0, w, color);
     if (!r) return 0;
     dl_wide_shown = 1;
     /* lay over only what the game drew itself: dialog boxes and text (this
@@ -731,18 +758,27 @@ int dl_compose_wide(double alpha, int overlay, uint8_t *out, int w)
          * popup being shown right now, or direct drawing, is laid over) */
         if (direct) {                                    /* the level's own drawing first */
             for (y = ddy0; y < ddy1; y++)
-                memcpy(out + (y + owy) * w + ow + ddx0, base + (y + WIN_Y0) * 320 + WIN_X0 + ddx0, (size_t)(ddx1 - ddx0));
+                memcpy(out + (y + owy) * w + ow + ddx0, base + (y + WIN_Y0) * 320 + WIN_X0 + ddx0, (size_t)(ddx1 - ddx0) * sizeof *out);
         }
         if (overlay && dl_capturing && rec->dirty) {
             for (y = rec->dy0; y < rec->dy1; y++)
-                memcpy(out + (y + ocy) * w + ocx + rec->dx0, base + (y + WIN_Y0) * 320 + WIN_X0 + rec->dx0, (size_t)(rec->dx1 - rec->dx0));
+                memcpy(out + (y + ocy) * w + ocx + rec->dx0, base + (y + WIN_Y0) * 320 + WIN_X0 + rec->dx0, (size_t)(rec->dx1 - rec->dx0) * sizeof *out);
         }
         if (dlgd) {
             for (y = dgy0; y < dgy1; y++)
-                memcpy(out + (y + ocy) * w + ocx + dgx0, base + (y + WIN_Y0) * 320 + WIN_X0 + dgx0, (size_t)(dgx1 - dgx0));
+                memcpy(out + (y + ocy) * w + ocx + dgx0, base + (y + WIN_Y0) * 320 + WIN_X0 + dgx0, (size_t)(dgx1 - dgx0) * sizeof *out);
         }
     }
     }
-    if (dl_immersive) hud_band(out, w, base);         /* the Immersive HUD bar (port_hud.c) */
+    if (dl_immersive) hud_band(out, w, base, color);         /* the Immersive HUD bar (port_hud.c) */
+    return 1;
+}
+
+int dl_compose_wide(double alpha, int overlay, uint8_t *out, int w)
+{
+    static ArtPixel pixels[VIEW_MAX * 200];
+    int i;
+    if (!dl_compose_wide_color(alpha, overlay, pixels, w, 0)) return 0;
+    for (i = 0; i < w * 200; i++) out[i] = (uint8_t)pixels[i];
     return 1;
 }

@@ -51,6 +51,111 @@
 
 static const uint8_t default_pal[16] = { 0, 1, 2, 3, 4, 5, 6, 7, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17 };
 
+int art_has_color;
+ArtPixel art_vram[ART_VRAM_PIXELS], art_latch[8];
+ArtPixel *art_screens[5];
+
+typedef struct {
+    const uint8_t *data;
+    int bytes;
+    ArtPixel *pixels;
+} SpriteArt;
+static SpriteArt sprites[16];    /* the 16 sprite and glyph banks in load_graphics */
+static int sprite_count;
+
+void art_reset_resources(void)
+{
+    int i;
+    for (i = 0; i < sprite_count; i++) free(sprites[i].pixels);
+    for (i = 0; i < 5; i++) { free(art_screens[i]); art_screens[i] = NULL; }
+    sprite_count = 0;
+    if (art_has_color) {
+        memset(art_vram, 0, sizeof art_vram);
+        memset(art_latch, 0, sizeof art_latch);
+    }
+    art_has_color = 0;
+}
+
+void art_set_sprite_pixels(const uint8_t *dst, int bytes, ArtPixel *pixels)
+{
+    if (!pixels) return;
+    if (sprite_count < sizeof sprites / sizeof sprites[0]) {
+        sprites[sprite_count++] = (SpriteArt){ dst, bytes, pixels };
+        art_has_color = 1;
+    } else free(pixels);
+}
+
+const ArtPixel *art_sprite_pixels(const uint8_t *src, int bytes)
+{
+    int i;
+    for (i = 0; i < sprite_count; i++) {
+        const SpriteArt *s = &sprites[i];
+        uintptr_t offset = (uintptr_t)src - (uintptr_t)s->data;
+        if (bytes <= s->bytes && offset <= (uintptr_t)(s->bytes - bytes) && offset % 5 == 0)
+            return s->pixels + offset / 5 * 8;
+    }
+    return NULL;
+}
+
+static ArtPixel resource_pixel(const unsigned char *p, int slot)
+{
+    uint32_t argb = (uint32_t)p[3] << 24 | (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2];
+    return (ArtPixel)argb << 32 | (ArtPixel)slot << 8 | (ArtPixel)slot;
+}
+
+ArtPixel art_over(ArtPixel src, ArtPixel dst, int opaque)
+{
+    uint32_t fore = (uint32_t)(src >> 32), back = (uint32_t)(dst >> 32);
+    unsigned a = fore >> 24, b = back >> 24, opacity, back_weight;
+    unsigned shift;
+    uint32_t rgb = 0;
+    if (opaque || a == 255) return src | ((ArtPixel)255 << 56);
+    if (!a) return dst;
+    if (!b) {
+        /* Indices 16 and 17 show an SDL backdrop underneath the play area. */
+        unsigned index = (unsigned)dst & 255;
+        if (index >= 16) return (src & ~(ArtPixel)255) | index;
+        back = ega_rgb(default_pal[index]);
+        b = 255;
+    }
+    back_weight = b * (255 - a);
+    opacity = a * 255 + back_weight;
+    for (shift = 0; shift < 24; shift += 8) {
+        unsigned fc = (fore >> shift) & 255, bc = (back >> shift) & 255;
+        rgb |= ((fc * a * 255 + bc * back_weight + opacity / 2) / opacity) << shift;
+    }
+    rgb |= ((opacity + 127) / 255) << 24;
+    return (ArtPixel)rgb << 32 | (src & 0xF00) | ((b < 255 ? dst : src) & 255);
+}
+
+uint32_t art_resolve(ArtPixel pixel, const uint32_t palette[16])
+{
+    uint32_t argb = (uint32_t)(pixel >> 32);
+    unsigned slot = (unsigned)pixel & 255;
+    if (!argb) return slot < 16 ? palette[slot] : 0;
+    slot = ((unsigned)pixel >> 8) & 15;
+    if (ega_palette[slot] == default_pal[slot]) return argb;
+    return (argb & 0xFF000000u) | (palette[slot] & 0xFFFFFFu);
+}
+
+void art_present(ArtPixel *out, int page, int color)
+{
+    uint8_t indices[320 * 200];
+    size_t i, base = page ? 0x2000 * 8 : 0;
+    ega_present_indexed(indices, page);
+    for (i = 0; i < sizeof indices; i++)
+        out[i] = color && art_vram[base + i] ? art_vram[base + i] : (ArtPixel)indices[i];
+}
+
+void art_clear_legacy_state(void)
+{
+    /* Old saves have no display colors or level-specific backdrop colors.
+     * The shared tile and border cache still comes from this game's art. */
+    memset(art_vram, 0, 0x4000 * 8 * sizeof *art_vram);
+    memset(art_vram + 0x8000 * 8, 0, (ART_VRAM_PIXELS - 0x8000 * 8) * sizeof *art_vram);
+    memset(art_latch, 0, sizeof art_latch);
+}
+
 #define MAX_ART 24
 typedef struct {
     char name[24];               /* original file name, upper case ("DROP3.DN2") */
@@ -117,14 +222,17 @@ static int pixel_slot(const unsigned char *pixel)
     return nearest_slot((uint32_t)pixel[0] << 16 | (uint32_t)pixel[1] << 8 | pixel[2]);
 }
 
-int art_picture_planes(const char *name, uint8_t *planes)
+int art_picture_planes(const char *name, uint8_t *planes, ArtPixel **color)
 {
     unsigned char *pixels = resource_png(name, 320, 200);
     int i;
     if (!pixels) return 0;
+    *color = (ArtPixel *)malloc(320 * 200 * sizeof **color);
+    if (*color) art_has_color = 1;
     memset(planes, 0, 32000);
     for (i = 0; i < 320 * 200; i++) {
         int p, slot = pixel_slot(pixels + i * 4);
+        if (*color) (*color)[i] = resource_pixel(pixels + i * 4, slot) | ((ArtPixel)255 << 56);
         for (p = 0; p < 4; p++)
             if (slot & (1 << p)) planes[p * 8000 + i / 8] |= (uint8_t)(0x80 >> (i & 7));
     }
@@ -134,7 +242,7 @@ int art_picture_planes(const char *name, uint8_t *planes)
 
 /* Return the five-plane tile data without its three-byte DOS header.
  * The sheets use ten columns, except for the backdrop's native 13x10. */
-uint8_t *art_tile_planes(const char *name, int backdrop, int *size)
+uint8_t *art_tile_planes(const char *name, int backdrop, int *size, ArtPixel **color)
 {
     int side = 16, columns = 10, count = 50;
     int width, tile, bytes;
@@ -151,7 +259,9 @@ uint8_t *art_tile_planes(const char *name, int backdrop, int *size)
     bytes = count * side * side / 8 * 5;
     data = (uint8_t *)calloc((size_t)bytes, 1);
     if (data) {
+        ArtPixel *rgba = (ArtPixel *)malloc((size_t)count * side * side * sizeof *rgba);
         uint8_t *group = data;
+        *color = rgba;
         for (tile = 0; tile < count; tile++) {
             int x = (tile % columns) * side, y = (tile / columns) * side;
             int row, col;
@@ -162,6 +272,7 @@ uint8_t *art_tile_planes(const char *name, int backdrop, int *size)
                     for (bit = 0; bit < 8; bit++, pixel += 4) {
                         int p, slot = pixel_slot(pixel);
                         uint8_t mask = (uint8_t)(0x80 >> bit);
+                        if (*color) *rgba++ = resource_pixel(pixel, slot);
                         if (pixel[3] >= 128) group[0] |= mask;
                         for (p = 0; p < 4; p++)
                             if (slot & (1 << p)) group[p + 1] |= mask;

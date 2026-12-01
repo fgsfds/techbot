@@ -3,8 +3,8 @@
  *
  * A snapshot holds what a quicksave holds (see port_qsave.c: every global in
  * globals.def, the actor routine list, the far-heap arena with the live map,
- * EGA memory and registers, the sound position and the shot flag) plus the
- * two things a quicksave leaves out: the spent-shot pool (port) and the
+ * EGA memory and registers, optional PNG colors, the sound position and the
+ * shot flag) plus the spent-shot pool (port) and the
  * EGA "written" map.  Kept in RAM, so taking or restoring one costs a few
  * hundred kilobytes of copying and no file access.
  *
@@ -44,6 +44,9 @@ struct PortState {
     uint8_t *arena;              /* heap_arena_size bytes          */
     uint8_t *planes;             /* 4 x 64 KiB                     */
     uint8_t *spent;
+    int has_color;
+    ArtPixel *colors;
+    ArtPixel color_latch[8];
     ActorFn  fns[100];
     uint8_t  regs[64];
     uint8_t  written[8000];
@@ -67,7 +70,8 @@ PortState *port_state_new(void)
     s->arena = (uint8_t *)malloc(heap_arena_size);
     s->planes = (uint8_t *)malloc(4 * 0x10000);
     s->spent = (uint8_t *)malloc(shots_spent_size());
-    if (!s->globals || !s->arena || !s->planes || !s->spent) { port_state_free(s); return NULL; }
+    s->colors = (ArtPixel *)malloc(sizeof art_vram);
+    if (!s->globals || !s->arena || !s->planes || !s->spent || !s->colors) { port_state_free(s); return NULL; }
     return s;
 }
 
@@ -75,6 +79,7 @@ void port_state_free(PortState *s)
 {
     if (!s) return;
     free(s->globals); free(s->arena); free(s->planes); free(s->spent);
+    free(s->colors);
     free(s);
 }
 
@@ -88,6 +93,11 @@ void port_state_save(PortState *s)
     memcpy(s->arena, heap_arena, heap_arena_size);
     for (i = 0; i < 4; i++) memcpy(s->planes + i * 0x10000, ega_planes[i], 0x10000);
     ega_regs_get(s->regs);
+    s->has_color = art_has_color;
+    if (s->has_color) {
+        memcpy(s->colors, art_vram, sizeof art_vram);
+        memcpy(s->color_latch, art_latch, sizeof art_latch);
+    }
     memcpy(s->written, ega_written, sizeof s->written);
     shots_spent_get(s->spent);
     s->sound_pos = sound_get_pos();
@@ -104,6 +114,11 @@ void port_state_load(const PortState *s)
     memcpy(heap_arena, s->arena, heap_arena_size);
     for (i = 0; i < 4; i++) memcpy(ega_planes[i], s->planes + i * 0x10000, 0x10000);
     ega_regs_set(s->regs);
+    if (s->has_color) {
+        memcpy(art_vram, s->colors, sizeof art_vram);
+        memcpy(art_latch, s->color_latch, sizeof art_latch);
+        art_has_color = 1;
+    } else if (art_has_color) art_clear_legacy_state();
     memcpy(ega_written, s->written, sizeof ega_written);
     shots_spent_set(s->spent);
     sound_set_pos(s->sound_pos);
@@ -127,6 +142,10 @@ uint64_t port_state_hash(const PortState *s)
     h = fnv(h, s->arena, heap_arena_size);
     h = fnv(h, s->planes, 4 * 0x10000);
     h = fnv(h, s->regs, ega_regs_size());
+    if (s->has_color) {
+        h = fnv(h, s->colors, sizeof art_vram);
+        h = fnv(h, s->color_latch, sizeof art_latch);
+    }
     h = fnv(h, s->written, sizeof s->written);
     h = fnv(h, s->spent, shots_spent_size());
     h = fnv(h, &s->sound_pos, sizeof s->sound_pos);
@@ -145,5 +164,7 @@ int port_state_compare(const PortState *a, const PortState *b)
     if (memcmp(a->written, b->written, sizeof a->written)) return 6;
     if (memcmp(a->spent, b->spent, shots_spent_size())) return 7;
     if (a->sound_pos != b->sound_pos || a->shot_pass != b->shot_pass) return 8;
+    if (a->has_color != b->has_color || (a->has_color &&
+        (memcmp(a->colors, b->colors, sizeof art_vram) || memcmp(a->color_latch, b->color_latch, sizeof art_latch)))) return 9;
     return 0;
 }

@@ -221,8 +221,6 @@ static void wide_shot(void)
         /* centre of the wide picture vs the original window (backdrop pixels skipped) */
         static uint8_t ex[320 * 200];
         long d = 0, n = 0, edge = 0; int x, y, ox = dl_play_x0() + dl_view_offset(), oy = dl_play_y0() + dl_view_offset_y();
-        uint8_t bd[208 * 160];
-        dl_backdrop(bd);
         ega_present_indexed(ex, ega_display_page);
         for (y = 16; y < 176; y++) for (x = 16; x < 224; x++) {
             uint8_t a = out[(y - 16 + oy) * wide_w + ox + x - 16], b = ex[y * 320 + x];
