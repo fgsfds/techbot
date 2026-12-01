@@ -444,6 +444,29 @@ included.
 `show_fps = 1` in `TECHBOT.CFG` shows the measured frame rate in the window
 title.
 
+### Replacing original graphics with PNGs
+
+Place the PNGs in the game folder. Techbot tries these names in order for a resource such as `MAN0.DN1`:
+
+1. `MAN0.DN1.png` (keep the episode extension and append `.png`)
+2. `PNG/DN1/MAN0.png` (one subfolder per episode)
+3. `MAN0.png` (shared across episodes)
+
+Use the original pixel dimensions and tile order. All sheets are laid out left to right, then top to bottom.
+
+| Resource | PNG size | Layout |
+| --- | --- | --- |
+| `DN`, `END`, `BADGUY`, `DUKE`, `CREDITS` | 320×200 | Full-screen image |
+| `DROP*` | 208×160 | 13 columns × 10 rows of 16×16 tiles |
+| `FONT*` | 80×40 | 10 columns × 5 rows of 8×8 glyphs |
+| `ANIM*`, `BACK*`, `BORDER`, `MAN*`, `NUMBERS`, `OBJECT*`, `SOLID*` | 160×80 | 10 columns × 5 rows of 16×16 tiles. Leave the unused cells at the end of `BORDER` and `NUMBERS` blank. |
+
+Techbot maps the PNG colors to the nearest of the game's 16 EGA colors.
+For masked sprites and glyphs, alpha values below 128 are transparent.
+If no matching PNG can be read at the expected size, Techbot uses the DOS
+resource. Valid PNG replacements also take priority over the corresponding
+`widescreen/` artwork. Restart the game after changing a PNG.
+
 ### Widescreen art (replacement pictures and backdrops)
 
 In Enhanced mode with a Wide aspect (or, for backdrops, a Slim HUD or Off), Techbot looks in a **`widescreen`**

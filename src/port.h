@@ -453,6 +453,8 @@ const char *port_log_path(void);
  * port_art.c: PNGs in <game folder>/widescreen/, named after an original
  * picture or backdrop file + ".png", shown instead in Enhanced widescreen. */
 enum { ART_PICTURE = 0, ART_BACKDROP = 1 };
+int art_picture_planes(const char *name, uint8_t *planes);
+uint8_t *art_tile_planes(const char *name, int backdrop, int *size);  /* caller frees */
 typedef struct {
     int w, h;                    /* art size in pixels                              */
     int game_pixels;             /* height a multiple of 200/160: 1.2x-tall pixels  */

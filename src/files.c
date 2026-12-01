@@ -24,19 +24,23 @@ static FILE *gopen(const char *name, const char *mode) { return fopen(game_path(
 int load_tiles(const char *name, uint16_t vram, int bytes)   /* (port) 0 = no such file */
 {
     FILE *f;
-    int i, n = bytes / 4, p;
+    uint8_t *png;
+    int i, n = bytes / 4, p, png_size = 0;
     if (!name || !*name) return 0;
+    png = art_tile_planes(name, bytes == 0x5140, &png_size);
     f = gopen(name, "rb");
-    if (!f) return 0;
-    fgetc(f); fgetc(f); fgetc(f);
+    if (!f && !png) return 0;
+    if (f) { fgetc(f); fgetc(f); fgetc(f); }
     for (i = 0; i < n; i++) {
-        fgetc(f);
+        if (f) fgetc(f);
         for (p = 0; p < 4; p++) {
-            int c = fgetc(f);
+            int c = f ? fgetc(f) : EOF;
+            if (i * 5 < png_size) c = png[i * 5 + p + 1];
             ega_planes[p][(uint16_t)(0x4000 + vram + i)] = (uint8_t)c;
         }
     }
-    fclose(f);
+    if (f) fclose(f);
+    free(png);
     return 1;
 }
 
@@ -55,17 +59,27 @@ PortDrop port_drop[2];                   /* (port) see port.h */
 static void load_raw(const char *name, uint8_t *dst, int bytes)
 {
     FILE *f = gopen(name, "rb");
-    if (!f) return;
-    fgetc(f); fgetc(f); fgetc(f);
-    { size_t n = fread(dst, (size_t)bytes, 1, f); (void)n; }
-    fclose(f);
+    int png_size = 0;
+    uint8_t *png = art_tile_planes(name, 0, &png_size);
+    if (f) {
+        size_t n;
+        fgetc(f); fgetc(f); fgetc(f);
+        n = fread(dst, (size_t)bytes, 1, f); (void)n;
+        fclose(f);
+    }
+    if (png) {
+        memcpy(dst, png, (size_t)(png_size < bytes ? png_size : bytes));
+        free(png);
+    }
 }
 
 /* 108E:30B0 etc.  32000-byte planar full-screen pictures */
 static uint8_t *load_screen(const char *name)
 {
-    FILE *f = gopen(name, "rb");
+    FILE *f;
     uint8_t *b = (uint8_t *)calloc(1, 0x7D01);
+    if (!b || art_picture_planes(name, b)) return b;
+    f = gopen(name, "rb");
     if (f) { size_t n = fread(b, 0x7D00, 1, f); (void)n; fclose(f); }
     return b;
 }

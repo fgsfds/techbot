@@ -1,5 +1,5 @@
 /*
- * port_art.c - replacement art from the "widescreen" subfolder.
+ * port_art.c - PNG replacements for original graphics and widescreen artwork.
  *
  * In Enhanced widescreen, a PNG in <game folder>/widescreen/ named after an
  * original picture or backdrop file plus ".png" (DN.DN1.png, DROP3.DN2.png -
@@ -76,6 +76,103 @@ static int nearest_slot(uint32_t argb)
         if (d < bd) { bd = d; best = i; }
     }
     return best;
+}
+
+/* Accept the original DOS name plus .png, the extractor's episode
+ * folders, or an episode-independent PNG with the DOS extension replaced. */
+static unsigned char *resource_png(const char *name, int width, int height)
+{
+    char upper[24], paths[3][32];
+    size_t len = strlen(name), stem;
+    int i;
+    if (len < 5 || len >= sizeof upper) return NULL;
+    for (i = 0; name[i]; i++) {
+        if (name[i] == '/' || name[i] == '\\' || name[i] == ':') return NULL;
+        upper[i] = (char)toupper((unsigned char)name[i]);
+    }
+    upper[i] = 0;
+    stem = len - 4;
+    if (strncmp(upper + stem, ".DN", 3) || upper[len - 1] < '1' || upper[len - 1] > '3')
+        return NULL;
+
+    snprintf(paths[0], sizeof paths[0], "%s.png", upper);
+    snprintf(paths[1], sizeof paths[1], "PNG/%s/%.*s.png", upper + stem + 1, (int)stem, upper);
+    snprintf(paths[2], sizeof paths[2], "%.*s.png", (int)stem, upper);
+    for (i = 0; i < 3; i++) {
+        int w, h, components;
+        unsigned char *pixels = NULL;
+        FILE *f = fopen(game_path(paths[i]), "rb");
+        if (!f) continue;
+        if (stbi_info_from_file(f, &w, &h, &components) && w == width && h == height)
+            pixels = stbi_load_from_file(f, &w, &h, &components, 4);
+        fclose(f);
+        if (pixels) return pixels;
+        port_log("art: %s: expected a readable %dx%d PNG", paths[i], width, height);
+    }
+    return NULL;
+}
+
+static int pixel_slot(const unsigned char *pixel)
+{
+    return nearest_slot((uint32_t)pixel[0] << 16 | (uint32_t)pixel[1] << 8 | pixel[2]);
+}
+
+int art_picture_planes(const char *name, uint8_t *planes)
+{
+    unsigned char *pixels = resource_png(name, 320, 200);
+    int i;
+    if (!pixels) return 0;
+    memset(planes, 0, 32000);
+    for (i = 0; i < 320 * 200; i++) {
+        int p, slot = pixel_slot(pixels + i * 4);
+        for (p = 0; p < 4; p++)
+            if (slot & (1 << p)) planes[p * 8000 + i / 8] |= (uint8_t)(0x80 >> (i & 7));
+    }
+    stbi_image_free(pixels);
+    return 1;
+}
+
+/* Return the five-plane tile data without its three-byte DOS header.
+ * The sheets use ten columns, except for the backdrop's native 13x10. */
+uint8_t *art_tile_planes(const char *name, int backdrop, int *size)
+{
+    int side = 16, columns = 10, count = 50;
+    int width, tile, bytes;
+    unsigned char *pixels;
+    uint8_t *data;
+    if (backdrop) { columns = 13; count = 130; }
+    else if (!strncasecmp_port(name, "FONT", 4)) side = 8;
+    else if (!strncasecmp_port(name, "NUMBERS.", 8)) count = 44;
+    else if (!strncasecmp_port(name, "BORDER.", 7)) count = 48;
+
+    width = columns * side;
+    pixels = resource_png(name, width, ((count + columns - 1) / columns) * side);
+    if (!pixels) return NULL;
+    bytes = count * side * side / 8 * 5;
+    data = (uint8_t *)calloc((size_t)bytes, 1);
+    if (data) {
+        uint8_t *group = data;
+        for (tile = 0; tile < count; tile++) {
+            int x = (tile % columns) * side, y = (tile / columns) * side;
+            int row, col;
+            for (row = 0; row < side; row++) {
+                for (col = 0; col < side; col += 8, group += 5) {
+                    const unsigned char *pixel = pixels + ((y + row) * width + x + col) * 4;
+                    int bit;
+                    for (bit = 0; bit < 8; bit++, pixel += 4) {
+                        int p, slot = pixel_slot(pixel);
+                        uint8_t mask = (uint8_t)(0x80 >> bit);
+                        if (pixel[3] >= 128) group[0] |= mask;
+                        for (p = 0; p < 4; p++)
+                            if (slot & (1 << p)) group[p + 1] |= mask;
+                    }
+                }
+            }
+        }
+        *size = bytes;
+    }
+    stbi_image_free(pixels);
+    return data;
 }
 
 /* Art in the game's own pixels (shown 1.2x as tall as wide, unsmoothed) is
@@ -165,6 +262,9 @@ static void load(Entry *e, int kind)
     unsigned char *px;
     uint8_t *file;
     long len;
+    /* An explicit resource replacement also takes precedence in Wide. */
+    px = resource_png(e->name, kind == ART_BACKDROP ? 208 : 320, kind == ART_BACKDROP ? 160 : 200);
+    if (px) { stbi_image_free(px); e->missing = 1; return; }
     snprintf(path, sizeof path, "widescreen/%s.png", e->name);
     f = fopen(game_path(path), "rb");
     if (!f) { e->missing = 1; return; }
