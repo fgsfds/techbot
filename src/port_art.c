@@ -82,10 +82,11 @@ static int nearest_slot(uint32_t argb)
 int port_case_file(char *out, size_t capacity, const char *dir, const char *folder, const char *name);
 #endif
 
-/* Use the episode-specific PNG first, then the shared PNG, in PNG/. */
+/* Use the episode-specific PNG first, then the shared PNG, in PNGS/. */
 static unsigned char *resource_png(const char *name, int width, int height)
 {
-    char upper[24], paths[2][32];
+    static const char folder[] = "PNGS";
+    char upper[24], names[2][28], path[sizeof folder + sizeof names[0]];
     size_t len = strlen(name), stem;
     int i;
     if (len < 5 || len >= sizeof upper) return NULL;
@@ -98,16 +99,18 @@ static unsigned char *resource_png(const char *name, int width, int height)
     if (strncmp(upper + stem, ".DN", 3) || upper[len - 1] < '1' || upper[len - 1] > '3')
         return NULL;
 
-    snprintf(paths[0], sizeof paths[0], "PNG/%s.png", upper);
-    snprintf(paths[1], sizeof paths[1], "PNG/%.*s.png", (int)stem, upper);
+    snprintf(names[0], sizeof names[0], "%s.png", upper);
+    snprintf(names[1], sizeof names[1], "%.*s.png", (int)stem, upper);
     for (i = 0; i < 2; i++) {
         int w, h, components;
         unsigned char *pixels = NULL;
-        FILE *f = fopen(game_path(paths[i]), "rb");
+        FILE *f;
+        snprintf(path, sizeof path, "%s/%.*s", folder, (int)sizeof names[0] - 1, names[i]);
+        f = fopen(game_path(path), "rb");
 #ifndef _WIN32
         if (!f) {
             char resolved[1024];
-            if (port_case_file(resolved, sizeof resolved, game_path("."), "PNG", paths[i] + 4))
+            if (port_case_file(resolved, sizeof resolved, game_path("."), folder, names[i]))
                 f = fopen(resolved, "rb");
         }
 #endif
@@ -116,7 +119,7 @@ static unsigned char *resource_png(const char *name, int width, int height)
             pixels = stbi_load_from_file(f, &w, &h, &components, 4);
         fclose(f);
         if (pixels) return pixels;
-        port_log("art: %s: expected a readable %dx%d PNG", paths[i], width, height);
+        port_log("art: %s: expected a readable %dx%d PNG", path, width, height);
     }
     return NULL;
 }
