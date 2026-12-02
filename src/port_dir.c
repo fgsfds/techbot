@@ -8,7 +8,42 @@
 #include <windows.h>
 #else
 #include <dirent.h>
+#include <strings.h>
 #include <sys/stat.h>
+#endif
+
+#ifndef _WIN32
+/* Preserve exact spellings when present. Otherwise choose a stable match if
+ * the directory contains names that differ only by case. */
+static int case_entry(const char *dir, const char *wanted, char *out, size_t capacity, int directory)
+{
+    DIR *d = opendir(dir);
+    struct dirent *entry;
+    char best[256] = "";
+    int len;
+    if (!d) return 0;
+    while ((entry = readdir(d))) {
+        const char *name = entry->d_name;
+        struct stat st;
+        if (strcasecmp(name, wanted) || strlen(name) >= sizeof best) continue;
+        len = snprintf(out, capacity, "%s/%s", dir, name);
+        if (len < 0 || (size_t)len >= capacity || stat(out, &st) != 0) continue;
+        if (directory ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode)) continue;
+        if (!strcmp(name, wanted)) { strcpy(best, name); break; }
+        if (!best[0] || strcmp(name, best) < 0) strcpy(best, name);
+    }
+    closedir(d);
+    if (!best[0]) return 0;
+    len = snprintf(out, capacity, "%s/%s", dir, best);
+    return len >= 0 && (size_t)len < capacity;
+}
+
+int port_case_file(char *out, size_t capacity, const char *dir, const char *folder, const char *name)
+{
+    char resolved[1024];
+    return case_entry(dir, folder, resolved, sizeof resolved, 1) &&
+           case_entry(resolved, name, out, capacity, 0);
+}
 #endif
 
 /* up to max file names (not folders) in dir; the number found */

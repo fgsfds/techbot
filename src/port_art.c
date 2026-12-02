@@ -78,6 +78,10 @@ static int nearest_slot(uint32_t argb)
     return best;
 }
 
+#ifndef _WIN32
+int port_case_file(char *out, size_t capacity, const char *dir, const char *folder, const char *name);
+#endif
+
 /* Use the episode-specific PNG first, then the shared PNG, in PNG/. */
 static unsigned char *resource_png(const char *name, int width, int height)
 {
@@ -100,6 +104,13 @@ static unsigned char *resource_png(const char *name, int width, int height)
         int w, h, components;
         unsigned char *pixels = NULL;
         FILE *f = fopen(game_path(paths[i]), "rb");
+#ifndef _WIN32
+        if (!f) {
+            char resolved[1024];
+            if (port_case_file(resolved, sizeof resolved, game_path("."), "PNG", paths[i] + 4))
+                f = fopen(resolved, "rb");
+        }
+#endif
         if (!f) continue;
         if (stbi_info_from_file(f, &w, &h, &components) && w == width && h == height)
             pixels = stbi_load_from_file(f, &w, &h, &components, 4);
