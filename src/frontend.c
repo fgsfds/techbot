@@ -61,6 +61,8 @@ static void show_picture(int idx)
     set_display_page(1);
     for (p = 0; p < 4; p++)
         for (i = 0; i < 0x1F40; i++) ega_planes[p][i] = img ? img[p * 0x1F40 + i] : 0;
+    if (art_screens[idx]) memcpy(art_vram, art_screens[idx], 320 * 200 * sizeof *art_vram);
+    else if (art_has_color) memset(art_vram, 0, 320 * 200 * sizeof *art_vram);
     port_picture = idx;                  /* (port) replacement art can stand in for it */
     port_text_tile = -1;
     memset(ega_written, 0, sizeof ega_written);   /* nothing drawn over it yet */

@@ -286,22 +286,75 @@ const uint8_t *port_map_override;
 int port_god;
 
 /* 0097:DE26  read the 128x90 cell map */
-static void read_map(const char *name)
+static void read_map(const char *name, uint8_t *dst)
 {
     FILE *f;
-    if (port_map_override) { memcpy(mapbuf, port_map_override, 0x5A00); return; }   /* (port) editor */
-    if (pack_map(level_index)) { memcpy(mapbuf, pack_map(level_index), 0x5A00); return; }   /* (port) a pack */
+    if (port_map_override) { memcpy(dst, port_map_override, 0x5A00); return; }   /* (port) editor */
+    if (pack_map(level_index)) { memcpy(dst, pack_map(level_index), 0x5A00); return; }   /* (port) a pack */
     f = fopen(game_path(name), "rb");
     port_patched = 0;
     if (f) {
-        size_t n = fread(mapbuf, 2, 0x2D00, f);
+        size_t n = fread(dst, 2, 0x2D00, f);
         fclose(f);
-        port_patch_map(name, mapbuf, n * 2);   /* (port) patches: Enhanced mode only (port_patch.c) */
+        port_patch_map(name, dst, n * 2);   /* (port) patches: Enhanced mode only (port_patch.c) */
     }
 }
 
 /* 0097:10FB  load a tile file into the VRAM tile cache at A000:4000+vram */
 int  load_tiles(const char *name, uint16_t vram, int bytes);   /* files.c */
+
+char art_backdrop_names[2][40];
+int art_backdrop_stage = -1;
+
+const char *art_backdrop_name(int which)
+{
+    return art_backdrop_names[which][0] ? art_backdrop_names[which] : NULL;
+}
+
+void load_level_backdrops(int level)
+{
+    /* (port) a backdrop of the editor's or of a pack's own choosing: a game
+     * file (of any episode) or a picture of its own; a file the game folder
+     * doesn't hold falls back to the slot's stock one */
+    int k;
+    for (k = 0; k < 2; k++) {
+        uint16_t at = k ? 0x8100 : 0x4000;
+        const char *bn = NULL;
+        const uint8_t *d = NULL;
+        long n = 0;
+        if (port_drop[k].data || port_drop[k].name[0]) { d = port_drop[k].data; n = port_drop[k].len; bn = port_drop[k].name; }
+        else if (pack.on) bn = pack_backdrop(level, k, &d, &n);
+        else bn = patch_backdrop(k, &d, &n);   /* (port) a patch's */
+        memset(art_backdrop_names[k], 0, sizeof art_backdrop_names[k]);
+        if (d) {
+            load_tiles_mem(d, n, at, 0x5140);
+            continue;
+        }
+        if (!bn || !load_tiles(bn, at, 0x5140)) {
+            bn = ds_farstr((uint16_t)(0xB47 + (level + k) * 4));
+            if (!load_tiles(bn, at, 0x5140)) continue;
+        }
+        snprintf(art_backdrop_names[k], sizeof art_backdrop_names[k], "%s", bn);
+    }
+    art_backdrop_stage = level;
+}
+
+void reload_level_backdrops(void)
+{
+    int saved = level_index, stage = saved & ~1;
+    uint8_t map[0x5A00];
+    if (saved < 0 || (pack.on ? saved >= pack.n : saved > 20)) return;
+    /* Restore patch metadata from the map file without changing the saved
+     * map. Hallways use the prior level's backdrop but their own notes. */
+    if (!pack.on && !port_map_override) {
+        level_index = stage;
+        read_map(ds_farstr((uint16_t)(0x3A4 + stage * 4)), map);
+    }
+    load_level_backdrops(stage);
+    level_index = saved;
+    if (!pack.on && !port_map_override && saved != stage)
+        read_map(ds_farstr((uint16_t)(0x3A4 + saved * 4)), map);
+}
 
 /* ------------------------------------------------------------------ */
 /* 0097:E3E0  reset per-level state, load map + backdrop, spawn actors */
@@ -354,26 +407,10 @@ void load_level(const char *name)
     boss_delay = 0x0A;
     boss_dead = 0; boss_ep1 = 0; n_floorspikes = 0; boss_end_timer = 0;
 
-    read_map(name);
+    read_map(name, mapbuf);
     WRITE_MODE_NORMAL();
-    if (level_index % 2 == 0) {
-        /* (port) a backdrop of the editor's or of a pack's own choosing: a game
-         * file (of any episode) or a picture of its own; a file the game folder
-         * doesn't hold falls back to the slot's stock one */
-        int k;
-        for (k = 0; k < 2; k++) {
-            uint16_t at = k ? 0x8100 : 0x4000;
-            const char *bn = NULL;
-            const uint8_t *d = NULL;
-            long n = 0;
-            if (port_drop[k].data || port_drop[k].name[0]) { d = port_drop[k].data; n = port_drop[k].len; bn = port_drop[k].name; }
-            else if (pack.on) bn = pack_backdrop(level_index, k, &d, &n);
-            else bn = patch_backdrop(k, &d, &n);   /* (port) a patch's */
-            if (d) load_tiles_mem(d, n, at, 0x5140);
-            else if (!bn || !load_tiles(bn, at, 0x5140))
-                load_tiles(ds_farstr((uint16_t)(0xB47 + (level_index + k) * 4)), at, 0x5140);
-        }
-    }
+    if (level_index % 2 == 0) load_level_backdrops(level_index);
+    else if (art_backdrop_stage != (level_index & ~1)) reload_level_backdrops();
     if (level_index % 2 == 0) {
         bonus_d247 = 1;
         bonus_5312 = 0;

@@ -444,6 +444,39 @@ included.
 `show_fps = 1` in `TECHBOT.CFG` shows the measured frame rate in the window
 title.
 
+### Replacing original graphics with PNGs
+
+Place replacement images in the game folder's `PNGS` directory. Keep all
+replacements directly in that directory. Techbot tries these files in order
+for a resource such as `MAN0.DN1`:
+
+1. `PNGS/MAN0.DN1.png` for episode 1. Use `.DN2.png` or `.DN3.png` for episodes 2 and 3.
+2. `PNGS/MAN0.png` for an image shared across episodes.
+3. `MAN0.DN1`, the original DOS resource.
+
+Use any PNG dimensions with the original sheet layout. The native sizes below
+show the layout the game expects. Scale both axes by the same amount to
+preserve proportions. The loader also accepts unequal and fractional scales.
+
+| Resource | Native size | Layout |
+| --- | --- | --- |
+| `DN`, `END`, `BADGUY`, `DUKE`, `CREDITS` | 320×200 | Full-screen image |
+| `DROP*` | 208×160 | Wide can show the sides of a wider PNG. Classic with the Classic HUD uses its center at the native 208:160 aspect. |
+| `FONT*` | 80×40 | 10 columns × 5 rows of glyphs |
+| `ANIM*`, `BACK*`, `BORDER`, `MAN*`, `NUMBERS`, `OBJECT*`, `SOLID*` | 160×80 | 10 columns × 5 rows of tiles. Leave the unused cells at the end of `BORDER` and `NUMBERS` blank. |
+
+Enhanced mode preserves RGB and samples the PNG at the resolution used for
+presentation. The game keeps its own logical tile positions and collision.
+Masked sprites and glyphs blend using PNG alpha. The game still draws its
+opaque tiles and pictures opaque. Palette effects follow each sample's
+nearest EGA color slot.
+
+Original mode keeps the 16-color EGA palette and uses one sample per original
+pixel. Alpha below 128 is transparent for masked graphics.
+If no matching PNG can be read as a PNG, Techbot uses the DOS
+resource. Valid PNG replacements also take priority over the corresponding
+`widescreen/` artwork. Restart the game after changing a PNG.
+
 ### Widescreen art (replacement pictures and backdrops)
 
 In Enhanced mode with a Wide aspect (or, for backdrops, a Slim HUD or Off), Techbot looks in a **`widescreen`**

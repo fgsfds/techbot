@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <limits.h>
 #include "icon_data.h"
 #ifdef _WIN32
 #include <process.h>                     /* _execv (episode select restarts) */
@@ -403,7 +404,7 @@ int pf_joystick_buttons(void) { return pad_buttons; }
 static int display_hz = 60;         /* the display's refresh rate            */
 static uint64_t present_started;    /* when the last present began (frame cap) */
 static int present_pending;         /* a present was held back by the cap     */
-static SDL_Texture *bdtex;           /* the backdrop, 208 x 160               */
+static SDL_Texture *bdtex;           /* DOS backdrop at presentation resolution */
 static SDL_Texture *sharp_tex;       /* sharp scaling: whole-number enlargement */
 static int sharp_w, sharp_h, sharp_ok = 1;
 static int out_w = 320;              /* width of the picture being shown       */
@@ -499,7 +500,7 @@ static SDL_Texture *art_texture(ArtTex *x, const Art *a)
 #endif
     }
     if (x->a != a || x->serial != a->serial) {
-        SDL_UpdateTexture(x->t, NULL, a->pixels, a->w * 4);
+        if (SDL_UpdateTexture(x->t, NULL, a->pixels, a->w * 4) != 0) return NULL;
         x->a = a; x->serial = a->serial;
     }
     return x->t;
@@ -523,7 +524,7 @@ static SDL_Rect cover_src(const Art *a, double area_aspect)
  * used when the second one is replacement art).  Two backdrops: each is drawn
  * into its own layer, multiplied by a mask of where it shows (MOD), and the
  * two layers are added - plain blend modes every renderer supports. */
-static void draw_backdrops(const SDL_Rect *bd, int w, const uint8_t *idx)
+static void draw_backdrops(const SDL_Rect *bd, int w, const ArtPixel *frame, SDL_Texture *primary, const SDL_Rect *native_src)
 {
     static uint32_t mpix[2][MAX_W * 200];
     SDL_Texture *t[2], *prev;
@@ -532,9 +533,9 @@ static void draw_backdrops(const SDL_Rect *bd, int w, const uint8_t *idx)
     double area;
     play_rect(w, &x0, &y0, &pw, &ph);
     area = pw / (ph * 1.2);                     /* displayed shape: lines are 1.2 tall */
-    t[0] = bd_art[0] ? art_texture(&at_bd[0], bd_art[0]) : NULL;
+    t[0] = primary;
     if (t[0]) s[0] = cover_src(bd_art[0], area);
-    else { t[0] = bdtex; s[0].x = 0; s[0].y = 0; s[0].w = 208; s[0].h = 160; }
+    else { t[0] = bdtex; s[0] = *native_src; }
     t[1] = dl_ext_bd2 && bd_art[1] ? art_texture(&at_bd[1], bd_art[1]) : NULL;
     if (!t[1]) { SDL_RenderCopy(ren, t[0], &s[0], bd); return; }
     s[1] = cover_src(bd_art[1], area);
@@ -551,7 +552,7 @@ static void draw_backdrops(const SDL_Rect *bd, int w, const uint8_t *idx)
     }
     for (y = 0; y < ph; y++)
         for (x = 0; x < pw; x++) {
-            uint8_t c = idx[(y0 + y) * w + x0 + x];
+            uint8_t c = (uint8_t)frame[(y0 + y) * w + x0 + x];
             mpix[0][y * pw + x] = c == 16 ? 0xFFFFFFFFu : 0xFF000000u;
             mpix[1][y * pw + x] = c == 17 ? 0xFFFFFFFFu : 0xFF000000u;
         }
@@ -644,35 +645,132 @@ static void clear_outside(void)
     SDL_RenderClear(ren);
 }
 
-static void show_indexed(const uint8_t *idx, int w, const uint8_t *backdrop)
+static int color_enabled(void) { return cfg.mode == MODE_ENHANCED && art_has_color; }
+
+static int ensure_stream_size(SDL_Texture **texture, int w, int h, SDL_BlendMode blend)
 {
-    static uint32_t pix[MAX_W * 200], bpix[208 * 160];
-    uint32_t pal[17];
-    SDL_Rect src = { 0, 0, w, 200 };
+    SDL_Texture *replacement;
+    int tex_w = 0, tex_h = 0;
+    if (*texture) SDL_QueryTexture(*texture, NULL, NULL, &tex_w, &tex_h);
+    if (tex_w >= w && tex_h >= h) return 1;
+    replacement = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, w, h);
+    if (!replacement) return 0;
+    SDL_SetTextureBlendMode(replacement, blend);
+    if (*texture) SDL_DestroyTexture(*texture);
+    *texture = replacement;
+    return 1;
+}
+
+static int upload_frame(SDL_Texture *texture, const ArtPixel *frame, int w, int h,
+                        SDL_Rect rect, const uint32_t palette[16])
+{
+    void *pixels;
+    int x, y, pitch, stride;
+    if (SDL_LockTexture(texture, &rect, &pixels, &pitch) != 0) return 0;
+    stride = pitch / (int)sizeof(uint32_t);
+    if (rect.w % w == 0 && rect.h % h == 0) {
+        int sx = rect.w / w, sy = rect.h / h;
+        for (y = 0; y < h; y++) {
+            uint32_t *row = (uint32_t *)pixels + (size_t)y * sy * stride;
+            for (x = 0; x < w; x++)
+                art_resolve_block(frame[(size_t)y * w + x], palette, row + x * sx, stride, sx, sy);
+        }
+    } else {
+        uint32_t dx = 2u * rect.w, dy = 2u * rect.h;
+        for (y = 0; y < rect.h; y++) {
+            uint64_t uy = (2ull * y + 1) * h;
+            ArtPoint fy = { uy % dy, dy };
+            const ArtPixel *input = frame + (uy / dy) * w;
+            uint32_t *row = (uint32_t *)pixels + (size_t)y * stride;
+            for (x = 0; x < rect.w; x++) {
+                uint64_t ux = (2ull * x + 1) * w;
+                ArtPoint fx = { ux % dx, dx };
+                row[x] = art_resolve_at(input[ux / dx], palette, fx, fy);
+            }
+        }
+    }
+    SDL_UnlockTexture(texture);
+    return 1;
+}
+
+static int sample_extent(int logical, int period, int output, int limit, int sharp)
+{
+    int64_t exact = (int64_t)logical * period;
+    int64_t budget;
+    if (period == 1 || output <= 0) return logical;
+    /* The exact grid already contains every texel boundary. For Sharp, leave
+     * room to supersample if the exact grid is larger than the display. */
+    budget = sharp ? 2ll * output : output;
+    if (limit > 0 && budget > limit) budget = limit;
+    if (budget > INT_MAX) budget = INT_MAX;
+    if (exact <= budget) {
+        /* The integral enlargement stage must fit as well. If it cannot,
+         * prefer a larger upload that Sharp can shrink directly. */
+        int64_t target = ((output + exact - 1) / exact) * exact;
+        if (!sharp || limit <= 0 || target <= limit) return (int)exact;
+    }
+    return (int)budget;
+}
+
+static int shows_primary_backdrop(const ArtPixel *frame, int w, int x, int y, int pw, int ph)
+{
+    int dx, dy;
+    for (dy = y; dy < y + ph; dy++)
+        for (dx = x; dx < x + pw; dx++)
+            if ((uint8_t)frame[(size_t)dy * w + dx] == 16) return 1;
+    return 0;
+}
+
+static void show_frame(const ArtPixel *frame, int w, const ArtPixel *backdrop)
+{
+    uint32_t pal[16];
+    SDL_Rect src = { 0, 0, w, 200 }, bd_src = { 0, 0, 208, 160 };
+    SDL_Texture *primary = NULL;
     Layout L = layout(w);
-    int i;
+    int i, x0 = 0, y0 = 0, pw = 0, ph = 0;
+    int use_sharp = cfg.scaling == SCALE_SHARP && sharp_ok;
     present_started = SDL_GetPerformanceCounter();
     present_pending = 0;
-    for (i = 0; i < 16; i++) pal[i] = 0xFF000000u | ega_rgb(ega_palette[i]);
-    pal[16] = 0;                                   /* transparent: backdrop shows */
-    for (i = 0; i < w * 200; i++) pix[i] = idx[i] >= 16 ? 0 : pal[idx[i]];   /* 16, 17: backdrops / picture art */
-    SDL_UpdateTexture(tex, &src, pix, w * 4);
     if (backdrop) {
-        for (i = 0; i < 208 * 160; i++) bpix[i] = pal[backdrop[i] & 15];
-        SDL_UpdateTexture(bdtex, NULL, bpix, 208 * 4);
+        play_rect(w, &x0, &y0, &pw, &ph);
+        if (bd_art[0]) primary = art_texture(&at_bd[0], bd_art[0]);
     }
+    if (color_enabled() && art_has_hires()) {
+        SDL_RendererInfo info = {0};
+        int sx = 1, sy = 1;
+        art_frame_density(frame, (size_t)w * 200, &sx, &sy);
+        SDL_GetRendererInfo(ren, &info);
+        src.w = sample_extent(w, sx, L.dst.w, info.max_texture_width, use_sharp);
+        src.h = sample_extent(200, sy, L.dst.h, info.max_texture_height, use_sharp);
+        if (!ensure_stream_size(&tex, src.w, src.h, SDL_BLENDMODE_BLEND)) {
+            src.w = w; src.h = 200;
+        }
+        if (backdrop && !primary && shows_primary_backdrop(frame, w, x0, y0, pw, ph)) {
+            sx = sy = 1;
+            art_frame_density(backdrop, 208 * 160, &sx, &sy);
+            bd_src.w = sample_extent(208, sx, (int)(pw * L.px + 0.5), info.max_texture_width, use_sharp);
+            bd_src.h = sample_extent(160, sy, (int)(ph * L.py + 0.5), info.max_texture_height, use_sharp);
+            if (!ensure_stream_size(&bdtex, bd_src.w, bd_src.h, SDL_BLENDMODE_NONE)) {
+                bd_src.w = 208; bd_src.h = 160;
+            }
+        }
+    }
+    for (i = 0; i < 16; i++) pal[i] = 0xFF000000u | ega_rgb(ega_palette[i]);
+    if (!upload_frame(tex, frame, w, 200, src, pal) ||
+        (backdrop && !primary && !upload_frame(bdtex, backdrop, 208, 160, bd_src, pal))) return;
     {
         /* Sharp: enlarge by whole numbers first (nearest neighbour, so every
-         * game pixel becomes an identical block), then shrink smoothly to the
+         * presented sample becomes an identical block), then shrink smoothly to the
          * exact size.  Every pixel ends up the same size; only the boundary
          * between two pixels is softened, by less than one screen pixel.
          * Nearest: straight to the window (sizes vary by a screen pixel). */
-        int kx = (int)ceil(L.px - 1e-6), ky = (int)ceil(L.py - 1e-6);
-        int sharp = cfg.scaling == SCALE_SHARP && sharp_ok &&
-                    (fabs(L.px - kx) > 1e-6 || fabs(L.py - ky) > 1e-6);
+        double px = (double)L.dst.w / src.w, py = (double)L.dst.h / src.h;
+        int kx = (int)ceil(px - 1e-6), ky = (int)ceil(py - 1e-6);
+        int sharp = use_sharp &&
+                    (fabs(px - kx) > 1e-6 || fabs(py - ky) > 1e-6);
         SDL_Rect area, bd;
         if (sharp) {
-            int tw = w * kx, th = 200 * ky;
+            int tw = src.w * kx, th = src.h * ky;
             if (!sharp_tex || tw > sharp_w || th > sharp_h) {
                 if (sharp_tex) SDL_DestroyTexture(sharp_tex);
                 sharp_w = tw > sharp_w ? tw : sharp_w; sharp_h = th > sharp_h ? th : sharp_h;
@@ -689,10 +787,11 @@ static void show_indexed(const uint8_t *idx, int w, const uint8_t *backdrop)
                 SDL_SetRenderDrawColor(ren, 0, 0, 0, pic_art ? 0 : 255);
                 SDL_RenderClear(ren);
                 if (backdrop) {
-                    int x0, y0, pw, ph;
-                    play_rect(w, &x0, &y0, &pw, &ph);
-                    bd.x = x0 * kx; bd.y = y0 * ky; bd.w = pw * kx; bd.h = ph * ky;
-                    draw_backdrops(&bd, w, idx);
+                    bd.x = (int)((double)x0 * tw / w + 0.5);
+                    bd.y = (int)((double)y0 * th / 200 + 0.5);
+                    bd.w = (int)((double)(x0 + pw) * tw / w + 0.5) - bd.x;
+                    bd.h = (int)((double)(y0 + ph) * th / 200 + 0.5) - bd.y;
+                    draw_backdrops(&bd, w, frame, primary, &bd_src);
                 }
                 SDL_RenderCopy(ren, tex, &src, &area);
                 SDL_SetRenderTarget(ren, NULL);
@@ -706,11 +805,9 @@ static void show_indexed(const uint8_t *idx, int w, const uint8_t *backdrop)
             clear_outside();
             if (pic_art) draw_picture_art(&L);
             if (backdrop) {
-                int x0, y0, pw, ph;
-                play_rect(w, &x0, &y0, &pw, &ph);
                 bd.x = L.dst.x + (int)(x0 * L.px + 0.5); bd.y = L.dst.y + (int)(y0 * L.py + 0.5);
                 bd.w = (int)(pw * L.px + 0.5);           bd.h = (int)(ph * L.py + 0.5);
-                draw_backdrops(&bd, w, idx);
+                draw_backdrops(&bd, w, frame, primary, &bd_src);
             }
             SDL_RenderCopy(ren, tex, &src, &L.dst);
         }
@@ -735,9 +832,11 @@ static void show_indexed(const uint8_t *idx, int w, const uint8_t *backdrop)
 }
 
 /* widescreen picture (composed by port_render.c), shown with the stretched backdrop */
+
 static int compose_wide(double alpha, int overlay)
 {
-    static uint8_t out[MAX_W * 200], bd[208 * 160];
+    static ArtPixel out[MAX_W * 200], bd[208 * 160];
+    int color = color_enabled();
     int w = wide_width();
     if ((w <= 320 && !want_imm()) || !(dl_frame_ready() || port_level_intro)) return 0;
     if (dl_view_w != play_w(w) || dl_immersive != want_imm() || (want_imm() && dl_view_h != imm_h())) update_view();
@@ -745,10 +844,10 @@ static int compose_wide(double alpha, int overlay)
     bd_art[0] = art_get(art_backdrop_name(0), ART_BACKDROP);
     bd_art[1] = art_get(art_backdrop_name(1), ART_BACKDROP);
     dl_ext_bd2 = bd_art[1] != NULL;
-    if (!dl_compose_wide(alpha, overlay, out, w)) return 0;
+    if (!dl_compose_wide_color(alpha, overlay, out, w, color)) return 0;
     out_w = w;
-    dl_backdrop(bd);
-    show_indexed(out, w, bd);
+    dl_backdrop(bd, color);
+    show_frame(out, w, bd);
     return 1;
 }
 
@@ -778,14 +877,14 @@ static int too_early(void)
  * by colour: a menu pixel that happens to match the picture beneath it would
  * otherwise let the art through.)  Tracked per screen byte (8 pixels): the
  * game's boxes and text sit on byte columns. */
-static int picture_with_art(uint8_t *idx)
+static int picture_with_art(ArtPixel *frame)
 {
     int i;
     pic_art = NULL;
     if (!want_wide() || port_in_play || port_picture < 0 || port_picture > 4) return 0;
     if (ega_display_page != 0) return 0;
     if (!(pic_art = art_get(picture_name(port_picture), ART_PICTURE))) return 0;
-    for (i = 0; i < 64000; i++) if (!ega_written[i >> 3]) idx[i] = 16;
+    for (i = 0; i < 64000; i++) if (!ega_written[i >> 3]) frame[i] = 16;
     return 1;
 }
 
@@ -801,27 +900,28 @@ static int hold_wide(void)
 /* a text page (Ordering information, the instructions, the story pages) in
  * widescreen: its tile carries on across the whole width, in step with the
  * page's own tiling, instead of black bars at the sides */
-static int text_page_wide(const uint8_t *page)
+static int text_page_wide(const ArtPixel *page)
 {
-    static uint8_t out[MAX_W * 200];
-    uint8_t t[256];
+    static ArtPixel out[MAX_W * 200];
+    ArtPixel tile[16][16];
     int w = wide_width(), off, x, y;
     if (!want_wide() || port_in_play || port_text_tile < 0 || w <= 320 || ega_display_page != 0) return 0;
-    ed_tile((uint16_t)port_text_tile, t);
+    for (y = 0; y < 16; y++)
+        for (x = 0; x < 16; x++) tile[y][x] = dl_tile_pixel((uint16_t)port_text_tile, x, y, color_enabled());
     off = (w - 320) / 2;
     for (y = 0; y < 200; y++)
         for (x = 0; x < w; x++) {
             int px = x - off;
-            out[y * w + x] = px >= 0 && px < 320 ? page[y * 320 + px] : t[(y & 15) * 16 + (((px % 16) + 16) & 15)];
+            out[y * w + x] = px >= 0 && px < 320 ? page[y * 320 + px] : tile[y & 15][((px % 16) + 16) & 15];
         }
     out_w = w;
-    show_indexed(out, w, NULL);
+    show_frame(out, w, NULL);
     return 1;
 }
 
 void pf_present(void)
 {
-    static uint8_t idx[320 * 200];
+    static ArtPixel frame[320 * 200];
 #ifdef PF_SDL_EMBED
     if (!embed_live) return;
 #endif
@@ -829,10 +929,10 @@ void pf_present(void)
     if (compose_wide(1.0, 1)) return;
     if (hold_wide()) return;
     out_w = 320;
-    ega_present_indexed(idx, ega_display_page);
-    if (text_page_wide(idx)) return;
-    picture_with_art(idx);
-    show_indexed(idx, 320, NULL);
+    art_present(frame, ega_display_page, color_enabled());
+    if (text_page_wide(frame)) return;
+    picture_with_art(frame);
+    show_frame(frame, 320, NULL);
     pic_art = NULL;
 }
 
@@ -850,7 +950,7 @@ static uint64_t present_period(void)
 }
 static void present_smooth(uint64_t now)
 {
-    static uint8_t idx[320 * 200];
+    static ArtPixel frame[320 * 200];
     /* the glide is timed so that the last refresh before the next update
      * lands on the end position (one refresh period short of the full step);
      * otherwise the last 10-20% of every step would be skipped as a jump */
@@ -862,10 +962,10 @@ static void present_smooth(uint64_t now)
     if (!cfg.smooth) alpha = 1.0;
     if (compose_wide(alpha, 0)) return;
     if (hold_wide()) return;
-    ega_present_indexed(idx, ega_display_page);
-    if (!dl_render(alpha, idx)) { pf_present(); return; }
+    art_present(frame, ega_display_page, color_enabled());
+    if (!dl_render_color(alpha, frame, color_enabled())) { pf_present(); return; }
     out_w = 320;
-    show_indexed(idx, 320, NULL);
+    show_frame(frame, 320, NULL);
 }
 
 /* ------------------------------------------------------------ timing:
@@ -1166,8 +1266,8 @@ void pf_sdl_play_begin(SDL_Window *w, SDL_Renderer *r)
         if (tex) SDL_DestroyTexture(tex);
         if (bdtex) SDL_DestroyTexture(bdtex);
         win = w; ren = r;
-        tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, MAX_W, 200);
-        bdtex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, 208, 160);
+        tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, MAX_W * 2, 400);
+        bdtex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, 416, 320);
         if (tex) SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
     }
     if (!audio) {                        /* the first play-test: sound and a controller */
@@ -1394,8 +1494,8 @@ int main(int argc, char **argv)
                  (ri.flags & SDL_RENDERER_TARGETTEXTURE) ? ", render targets" : "", pw, ph, ow, oh);
     }
     port_log_step("creating textures");
-    tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, MAX_W, 200);
-    bdtex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, 208, 160);
+    tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, MAX_W * 2, 400);
+    bdtex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, 416, 320);
     if (!tex || !bdtex) {
         char msg[512];
         snprintf(msg, sizeof msg, "Could not create textures: %s", SDL_GetError());

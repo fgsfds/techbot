@@ -24,19 +24,34 @@ static FILE *gopen(const char *name, const char *mode) { return fopen(game_path(
 int load_tiles(const char *name, uint16_t vram, int bytes)   /* (port) 0 = no such file */
 {
     FILE *f;
-    int i, n = bytes / 4, p;
+    uint8_t *png;
+    ArtPixel *rgba = NULL;
+    int i, n = bytes / 4, p, png_size = 0;
     if (!name || !*name) return 0;
+    png = art_tile_planes(name, bytes == 0x5140, &png_size, &rgba);
+    if (rgba) art_has_color = 1;
     f = gopen(name, "rb");
-    if (!f) return 0;
-    fgetc(f); fgetc(f); fgetc(f);
+    if (!f && !png) return 0;
+    if (f) { fgetc(f); fgetc(f); fgetc(f); }
     for (i = 0; i < n; i++) {
-        fgetc(f);
+        uint16_t off = (uint16_t)(0x4000 + vram + i);
+        if (art_has_color) {
+            ArtPixel *dst = art_vram + (size_t)off * 8;
+            if (rgba && i * 5 < png_size) {
+                int bit;
+                for (bit = 0; bit < 8; bit++) dst[bit] = rgba[i * 8 + bit] | ((ArtPixel)255 << 56);
+            } else memset(dst, 0, 8 * sizeof *dst);
+        }
+        if (f) fgetc(f);
         for (p = 0; p < 4; p++) {
-            int c = fgetc(f);
-            ega_planes[p][(uint16_t)(0x4000 + vram + i)] = (uint8_t)c;
+            int c = f ? fgetc(f) : EOF;
+            if (i * 5 < png_size) c = png[i * 5 + p + 1];
+            ega_planes[p][off] = (uint8_t)c;
         }
     }
-    fclose(f);
+    if (f) fclose(f);
+    free(rgba);
+    free(png);
     return 1;
 }
 
@@ -45,6 +60,7 @@ void load_tiles_mem(const uint8_t *data, long len, uint16_t vram, int bytes)
 {
     int i, n = bytes / 4, p;
     long at = 4;                         /* the header, then each group's mask byte skipped */
+    if (art_has_color) memset(art_vram + (size_t)(0x4000 + vram) * 8, 0, (size_t)n * 8 * sizeof *art_vram);
     for (i = 0; i < n; i++, at++)        /* past the end: 0FFh, as fgetc's EOF is in load_tiles */
         for (p = 0; p < 4; p++, at++) ega_planes[p][(uint16_t)(0x4000 + vram + i)] = at < len ? data[at] : 0xFF;
 }
@@ -55,17 +71,32 @@ PortDrop port_drop[2];                   /* (port) see port.h */
 static void load_raw(const char *name, uint8_t *dst, int bytes)
 {
     FILE *f = gopen(name, "rb");
-    if (!f) return;
-    fgetc(f); fgetc(f); fgetc(f);
-    { size_t n = fread(dst, (size_t)bytes, 1, f); (void)n; }
-    fclose(f);
+    int png_size = 0;
+    ArtPixel *rgba = NULL;
+    uint8_t *png = art_tile_planes(name, 0, &png_size, &rgba);
+    if (f) {
+        size_t n;
+        fgetc(f); fgetc(f); fgetc(f);
+        n = fread(dst, (size_t)bytes, 1, f); (void)n;
+        fclose(f);
+    }
+    if (png) {
+        int copy = png_size < bytes ? png_size : bytes;
+        memcpy(dst, png, (size_t)copy);
+        art_set_sprite_pixels(dst, copy, rgba);
+        free(png);
+    }
 }
 
 /* 108E:30B0 etc.  32000-byte planar full-screen pictures */
-static uint8_t *load_screen(const char *name)
+static uint8_t *load_screen(const char *name, int index)
 {
-    FILE *f = gopen(name, "rb");
+    FILE *f;
     uint8_t *b = (uint8_t *)calloc(1, 0x7D01);
+    free(art_screens[index]);
+    art_screens[index] = NULL;
+    if (!b || art_picture_planes(name, b, &art_screens[index])) return b;
+    f = gopen(name, "rb");
     if (f) { size_t n = fread(b, 0x7D00, 1, f); (void)n; fclose(f); }
     return b;
 }
@@ -111,6 +142,9 @@ static void hold_card(uint16_t from)
 
 void load_graphics(void)
 {
+    art_reset_resources();
+    art_backdrop_stage = -1;
+    memset(art_backdrop_names, 0, sizeof art_backdrop_names);
     load_tiles(ds_str(0x08D6), 0x3000, 0x1E00);                 /* border  */
     {
         /* The eight farmalloc() blocks are laid out exactly like Turbo C's
@@ -182,17 +216,17 @@ void load_graphics(void)
 static const uint16_t screen_name_off[5] = { 0x0AD1, 0x0AD8, 0x0AE0, 0x0AEB, 0x0AF4 };
 void load_screens(void)
 {
-    screen_img[0] = load_screen(ds_str(0x0AD1));   /* title            */
-    screen_img[1] = load_screen(ds_str(0x0AD8));   /* end              */
-    screen_img[2] = load_screen(ds_str(0x0AE0));   /* bad guy          */
-    screen_img[3] = load_screen(ds_str(0x0AEB));   /* duke             */
-    screen_img[4] = load_screen(ds_str(0x0AF4));   /* credits          */
+    screen_img[0] = load_screen(ds_str(0x0AD1), 0);   /* title            */
+    screen_img[1] = load_screen(ds_str(0x0AD8), 1);   /* end              */
+    screen_img[2] = load_screen(ds_str(0x0AE0), 2);   /* bad guy          */
+    screen_img[3] = load_screen(ds_str(0x0AEB), 3);   /* duke             */
+    screen_img[4] = load_screen(ds_str(0x0AF4), 4);   /* credits          */
 }
 /* (port) the END picture again: a pack's ending borrowed from another episode
  * shows that episode's (the others are the same in all three) */
 void reload_end_screen(void)
 {
-    uint8_t *b = load_screen(ds_str(0x0AD8));
+    uint8_t *b = load_screen(ds_str(0x0AD8), 1);
     free(screen_img[1]);
     screen_img[1] = b;
 }

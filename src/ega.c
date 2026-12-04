@@ -13,9 +13,8 @@
  * 5-planes-per-8-pixels format (mask,B,G,R,I) and are blitted with the
  * bit-mask register acting as transparency.
  *
- * Keeping this layer exact means the decompiled game logic renders pixel-
- * identically to the original. A port can later replace these functions
- * with a true-colour / widescreen renderer (see PORTING.md).
+ * The EGA data stays indexed for the original game. Optional PNG colors
+ * follow the same writes and latch copies in a separate presentation buffer.
  */
 #include "dn1.h"
 #include <string.h>
@@ -50,6 +49,7 @@ uint8_t ega_read(uint16_t off)
 {
     int p;
     for (p = 0; p < 4; p++) ega_latch[p] = ega_planes[p][off];
+    if (art_has_color) memcpy(art_latch, art_vram + (size_t)off * 8, sizeof art_latch);
     return ega_planes[gc[4] & 3][off];
 }
 
@@ -63,6 +63,16 @@ void ega_write(uint16_t off, uint8_t val)
     uint8_t mask = gc[8];
     if (off < 8000) ega_written[off] = 1;
     if (rot) val = (uint8_t)((val >> rot) | (val << (8 - rot)));
+    if (art_has_color && map_mask) {
+        ArtPixel *dst = art_vram + (size_t)off * 8;
+        if (mode == 1 && map_mask == 15) memcpy(dst, art_latch, sizeof art_latch);
+        else {
+            int bit;
+            uint8_t touched = mode == 1 ? 255 : mode == 3 ? (uint8_t)(mask & val) : mask;
+            if (touched == 255) memset(dst, 0, sizeof art_latch);
+            else for (bit = 0; bit < 8; bit++) if (touched & (0x80 >> bit)) dst[bit] = 0;
+        }
+    }
     for (p = 0; p < 4; p++) {
         uint8_t d, l;
         if (!((map_mask >> p) & 1)) continue;
@@ -142,10 +152,41 @@ void blit_column_up(int x, int y, int back)
              * outside the EGA's 64 KiB window: that read does not load the
              * latches, so the write stores the previous (stale) latches. */
             if (base + si < 0x10000) ega_read((uint16_t)(base + si));
-            if (base + di < 0x10000) ega_write((uint16_t)(base + di), 0);
+            if (base + di < 0x10000) {
+                ega_write((uint16_t)(base + di), 0);
+                if (art_has_color && (gc[5] & 3) == 1 && map_mask == 15) {
+                    ArtPixel *dst = art_vram + (size_t)(base + di) * 8;
+                    int bit;
+                    for (bit = 0; bit < 8; bit++) dst[bit] = art_flip_y(dst[bit]);
+                }
+            }
             si++; di++;
         }
         di += 0x26; si -= 0x52;
+    }
+}
+
+static void sprite_under(uint16_t off, const ArtPixel *src, ArtPixel under[8])
+{
+    int bit;
+    for (bit = 0; bit < 8; bit++) {
+        unsigned alpha = (unsigned)(src[bit] >> 56);
+        if (alpha && alpha < 255) {
+            int p, slot = 0;
+            for (p = 0; p < 4; p++) slot |= ((ega_planes[p][off] >> (7 - bit)) & 1) << p;
+            under[bit] = art_vram_pixel(off, bit, slot);
+        }
+    }
+}
+
+static void sprite_over(uint16_t off, const ArtPixel *src, const ArtPixel under[8], int opaque)
+{
+    int bit;
+    ArtPixel *dst = art_vram + (size_t)off * 8;
+    for (bit = 0; bit < 8; bit++) {
+        unsigned alpha = (unsigned)(src[bit] >> 56);
+        if (opaque || alpha == 255) dst[bit] = art_over(src[bit], 0, 1);
+        else if (alpha) dst[bit] = art_over(src[bit], under[bit], 0);
     }
 }
 
@@ -157,15 +198,19 @@ void draw_sprite(const uint8_t *src, int x, int y)
     else dl_note_direct(x * 8, y, 16, 16);
     if (dl_clip(DL_SPRITE, x, y, 2)) return;
     int r, b, p;
+    const ArtPixel *color = art_sprite_pixels(src, 160);
     uint16_t o = (uint16_t)(y * 40 + x + page_base());
     ega_outb(0x3C4, 2);
     for (r = 0; r < 16; r++) {
         for (b = 0; b < 2; b++) {
+            ArtPixel under[8];
+            if (color) sprite_under(o, color, under);
             ega_outb(0x3CE, 8); ega_outb(0x3CF, *src++);
             for (p = 0; p < 4; p++) {
                 ega_outb(0x3C5, (uint8_t)(1 << p));
                 ega_read(o); ega_write(o, *src++);
             }
+            if (color) { sprite_over(o, color, under, 0); color += 8; }
             o++;
         }
         o += 0x26;
@@ -180,14 +225,18 @@ void draw_glyph_masked(const uint8_t *src, int x, int y)
     if (dl_capturing) dl_record(DL_GLYPH, src, 0, x, y, 0);                   /* (port) */
     else dl_note_direct(x * 8, y, 8, 8);
     int r, p;
+    const ArtPixel *color = art_sprite_pixels(src, 40);
     uint16_t o = (uint16_t)(y * 40 + x + page_base());
     ega_outb(0x3C4, 2);
     for (r = 0; r < 8; r++) {
+        ArtPixel under[8];
+        if (color) sprite_under(o, color, under);
         ega_outb(0x3CE, 8); ega_outb(0x3CF, *src++);
         for (p = 0; p < 4; p++) {
             ega_outb(0x3C5, (uint8_t)(1 << p));
             ega_read(o); ega_write(o, *src++);
         }
+        if (color) { sprite_over(o, color, under, 0); color += 8; }
         o += 0x28;
     }
     ega_outb(0x3C5, 0x0F);
@@ -199,6 +248,7 @@ void draw_glyph_opaque(const uint8_t *src, int x, int y)
 {
     if (dl_capturing) dl_record(DL_GLYPH_OPAQUE, src, 0, x, y, 0);            /* (port) */
     int r, p;
+    const ArtPixel *color = art_sprite_pixels(src, 40);
     uint16_t o = (uint16_t)(y * 40 + x + page_base());
     ega_outb(0x3C4, 2);
     for (r = 0; r < 8; r++) {
@@ -207,6 +257,7 @@ void draw_glyph_opaque(const uint8_t *src, int x, int y)
             ega_outb(0x3C5, (uint8_t)(1 << p));
             ega_read(o); ega_write(o, *src++);
         }
+        if (color) { sprite_over(o, color, NULL, 1); color += 8; }
         o += 0x28;
     }
     ega_outb(0x3C5, 0x0F);

@@ -9,8 +9,8 @@
  *   - the far-heap arena (live map, plus sprite data and the USERDEMO buffer)
  *   - EGA memory (both pages and the tile cache) and the adapter registers
  *   - the two statics outside globals.def (sound position, shot flag)
- * The status panel, backdrop and tiles therefore come back as they were,
- * even on a different level, without reloading anything.
+ * The saved display pages restore the visible frame. Graphics caches are
+ * rebuilt or retained from the current game files so edited PNGs stay active.
  */
 #include "dn1.h"
 #include "port.h"
@@ -125,13 +125,28 @@ int port_qs_info(int *lvl_index, long *sc)
  * the snapshot before the first frame of play (see play_level_loop) */
 int port_resume_qs;
 
+/* The RGB5 trailer stores exact source spans. Older quicksaves remain readable. */
+static const char hires_color_magic[4] = { 'R', 'G', 'B', '5' };
+static const char grid_color_magic[4] = { 'R', 'G', 'B', '4' };
+static const char quad_color_magic[4] = { 'R', 'G', 'B', '3' };
+static const char color_magic[4] = { 'R', 'G', 'B', '2' };
+static const char legacy_color_magic[4] = { 'R', 'G', 'B', '1' };
+int art_write_display(FILE *file, int hires);
+int port_replace_file(const char *tmp, const char *destination);
+ArtPixel *art_read_display(FILE *file, ArtPixel latch[8], int format);
+ArtPixel *art_read_legacy_display(FILE *file, ArtPixel latch[8]);
+
 void port_quicksave(void)
 {
     const StateVar *v;
     uint8_t regs[64], idx[100];
-    int i, j;
+    char destination[1024], tmp[sizeof destination + sizeof ".tmp"];
+    int i, j, failed = 0;
     uint16_t sp = sound_get_pos();
-    FILE *f = fopen(game_path(qsv_name()), "wb");
+    FILE *f;
+    snprintf(destination, sizeof destination, "%s", game_path(qsv_name()));
+    snprintf(tmp, sizeof tmp, "%s.tmp", destination);
+    f = fopen(tmp, "wb");
     if (!f) { message("Could not save!"); return; }
     for (i = 0; i < 100; i++) {
         idx[i] = 0xFF;
@@ -149,15 +164,23 @@ void port_quicksave(void)
     for (i = 0; i < 4; i++) fwrite(ega_planes[i], 0x10000, 1, f);
     ega_regs_get(regs);
     fwrite(regs, ega_regs_size(), 1, f);
-    i = ferror(f);
-    fclose(f);
-    message(i ? "Could not save!" : "Game saved.");
+    if (art_has_color) {
+        int hires = art_has_hires();
+        failed = fwrite(hires ? hires_color_magic : color_magic, sizeof color_magic, 1, f) != 1 ||
+                 !art_write_display(f, hires);
+    }
+    if (ferror(f)) failed = 1;
+    if (fclose(f) != 0) failed = 1;
+    if (!failed && !port_replace_file(tmp, destination)) failed = 1;
+    if (failed) remove(tmp);
+    message(failed ? "Could not save!" : "Game saved.");
 }
 
 int port_quickload(void)
 {
     const StateVar *v;
     uint8_t regs[64], idx[100], *globals, *arena, *planes;
+    ArtPixel *colors = NULL, color_latch[8];
     char m[8];
     size_t gsz = globals_size(), off;
     uint16_t sp;
@@ -177,6 +200,17 @@ int port_quickload(void)
     if (ok) { int lo = fgetc(f), hi = fgetc(f), s = fgetc(f); ok = s != EOF; sp = (uint16_t)(lo | (hi << 8)); shot = (uint8_t)s; }
     ok = ok && fread(arena, heap_arena_size, 1, f) == 1 && fread(planes, 4 * 0x10000, 1, f) == 1 &&
          fread(regs, ega_regs_size(), 1, f) == 1;
+    if (ok) {
+        size_t trailer = fread(m, 1, sizeof color_magic, f);
+        if (trailer == sizeof color_magic) {
+            if (!memcmp(m, hires_color_magic, sizeof hires_color_magic)) colors = art_read_display(f, color_latch, 5);
+            else if (!memcmp(m, grid_color_magic, sizeof grid_color_magic)) colors = art_read_display(f, color_latch, 4);
+            else if (!memcmp(m, quad_color_magic, sizeof quad_color_magic)) colors = art_read_display(f, color_latch, 3);
+            else if (!memcmp(m, color_magic, sizeof color_magic)) colors = art_read_display(f, color_latch, 0);
+            else if (!memcmp(m, legacy_color_magic, sizeof legacy_color_magic)) colors = art_read_legacy_display(f, color_latch);
+        }
+        ok = trailer == 0 ? !ferror(f) : colors != NULL;
+    }
     for (i = 0; ok && i < 100; i++) if (idx[i] != 0xFF && idx[i] >= N_ACTORS) ok = 0;
     fclose(f);
     if (ok) {
@@ -184,8 +218,22 @@ int port_quickload(void)
         for (i = 0; i < 100; i++) actor_fns[i] = idx[i] == 0xFF ? NULL : actor_table[idx[i]];
         sound_set_pos(sp);
         player_shot_pass = shot;
-        memcpy(heap_arena, arena, heap_arena_size);
-        for (i = 0; i < 4; i++) memcpy(ega_planes[i], planes + i * 0x10000, 0x10000);
+        /* Keep the sprite banks and shared tile cache loaded at startup. The
+         * saved map, demos and display pages are still restored verbatim. */
+        off = (size_t)(demo_user - heap_arena);
+        memcpy(heap_arena, arena, (size_t)(font_gfx - heap_arena));
+        memcpy(demo_user, arena + off, heap_arena_size - off);
+        if (art_has_color) art_clear_legacy_state();
+        if (colors) {
+            memcpy(art_vram, colors, ART_DISPLAY_PIXELS * sizeof *colors);
+            memcpy(art_latch, color_latch, sizeof art_latch);
+            art_has_color = 1;
+        }
+        for (i = 0; i < 4; i++) {
+            memcpy(ega_planes[i], planes + i * 0x10000, 0x4000);
+            memcpy(ega_planes[i] + 0x8000, planes + i * 0x10000 + 0x8000, 0x8000);
+        }
+        reload_level_backdrops();
         ega_regs_set(regs);
         pf_speaker(0);
         /* the snapshot was taken with the quicksave key down: resume as if it
@@ -194,7 +242,7 @@ int port_quickload(void)
         dl_reset();
         shots_spent_clear();             /* spent shots are not part of the snapshot */
     }
-    free(globals); free(arena); free(planes);
+    free(globals); free(arena); free(planes); free(colors);
     message(ok ? "Game loaded." : "Quicksave unusable.");
     return ok;
 }

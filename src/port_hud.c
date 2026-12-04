@@ -18,7 +18,8 @@
  * for the number of shots.  The D-U-K-E letters - not on the original
  * panel - are worked out from the game's own record of them (see below).
  *
- * Everything is palette slots, so the bar fades with the game.
+ * The built-in HUD is indexed. Panel copies and letter sprites carry PNG
+ * colors too, with both following the game palette during fades.
  */
 #include "dn1.h"
 #include "port.h"
@@ -33,13 +34,13 @@ typedef struct {
 } Layout;
 
 /* copy a rectangle of the original panel (320-wide indexed page) into the picture */
-static void copy_panel(uint8_t *out, int w, const uint8_t *base, int sx, int sy, int cw, int ch, int dx, int dy)
+static void copy_panel(ArtPixel *out, int w, const ArtPixel *base, int sx, int sy, int cw, int ch, int dx, int dy)
 {
     int y;
-    for (y = 0; y < ch; y++) memcpy(out + (dy + y) * w + dx, base + (sy + y) * 320 + sx, (size_t)cw);
+    for (y = 0; y < ch; y++) memcpy(out + (dy + y) * w + dx, base + (sy + y) * 320 + sx, (size_t)cw * sizeof *out);
 }
 
-static void blit(uint8_t *out, int w, const uint8_t *src, int sw, int sh, int dx, int dy)
+static void blit(ArtPixel *out, int w, const uint8_t *src, int sw, int sh, int dx, int dy)
 {
     int x, y;
     for (y = 0; y < sh; y++)
@@ -49,18 +50,24 @@ static void blit(uint8_t *out, int w, const uint8_t *src, int sw, int sh, int dx
 
 /* a 16x16 object sprite (object_gfx: per 8 pixels mask, blue, green, red,
  * intensity), drawn with its mask */
-static void sprite(uint8_t *out, int w, uint16_t gfx, int dx, int dy)
+static void sprite(ArtPixel *out, int w, uint16_t gfx, int dx, int dy, int color)
 {
     const uint8_t *g = object_gfx + gfx;
+    const ArtPixel *pixels = color ? art_sprite_pixels(g, 160) : NULL;
     int r, b, bit, p;
     for (r = 0; r < 16; r++)
         for (b = 0; b < 2; b++) {
             const uint8_t *q = g + (r * 2 + b) * 5;
             for (bit = 0; bit < 8; bit++) {
                 int s = 7 - bit, c = 0;
+                ArtPixel *dst = out + (dy + r) * w + dx + b * 8 + bit;
+                if (pixels) {
+                    *dst = art_over(pixels[(r * 2 + b) * 8 + bit], *dst, 0);
+                    continue;
+                }
                 if (!((q[0] >> s) & 1)) continue;
                 for (p = 0; p < 4; p++) c |= ((q[1 + p] >> s) & 1) << p;
-                out[(dy + r) * w + dx + b * 8 + bit] = (uint8_t)c;
+                *dst = (ArtPixel)c;
             }
         }
 }
@@ -86,13 +93,13 @@ static void letters_got(int got[4])
 
 int hud_bar_top(void) { return HUD_BAR_TOP; }
 
-void hud_draw(uint8_t *out, int w, const uint8_t *base)
+void hud_draw(ArtPixel *out, int w, const ArtPixel *base, int color)
 {
     static const uint16_t letter_gfx[4] = { 0x49C0, 0x4A60, 0x4B00, 0x4BA0 };   /* (act_letters) */
     static const uint8_t *const power[4] = { &hud_power1[0][0], &hud_power2[0][0], &hud_power3[0][0], &hud_power4[0][0] };
     int alt = cfg.hud == HUD_IMMERSIVE_ALT, k, bx, o, y, n;
     Layout L;
-    uint8_t *row0 = out + HUD_BAR_TOP * w;
+    ArtPixel *row0 = out + HUD_BAR_TOP * w;
     if (w >= 424) { L.bar = alt ? &hud_wide_alt[0][0] : &hud_wide[0][0]; L.w = 424; L.o = 16; L.letters = 1; }
     else          { L.bar = alt ? &hud_43_alt[0][0] : &hud_43[0][0];     L.w = 320; L.o = 0;  L.letters = 0; }
     if (w < L.w) return;
@@ -103,9 +110,11 @@ void hud_draw(uint8_t *out, int w, const uint8_t *base)
      * narrow for the 16:9 one) */
     if (alt && w > L.w)
         for (y = 0; y < 200 - HUD_BAR_TOP; y++) {
-            uint8_t l = L.bar[y * L.w], r = L.bar[y * L.w + L.w - 1], *d = row0 + y * w;
-            if (l != 255) memset(d, l, (size_t)bx);
-            if (r != 255) memset(d + bx + L.w, r, (size_t)(w - bx - L.w));
+            uint8_t l = L.bar[y * L.w], r = L.bar[y * L.w + L.w - 1];
+            ArtPixel *d = row0 + y * w;
+            int x;
+            if (l != 255) for (x = 0; x < bx; x++) d[x] = l;
+            if (r != 255) for (x = bx + L.w; x < w; x++) d[x] = r;
         }
     /* (panel positions: the game's own, in draw_health / draw_number /
      * draw_firepower / draw_inventory / inventory_add; bar positions: the
@@ -124,6 +133,6 @@ void hud_draw(uint8_t *out, int w, const uint8_t *base)
     if (L.letters) {                                                 /* D, U, K, E: each its own slot */
         int got[4];
         letters_got(got);
-        for (k = 0; k < 4; k++) if (got[k]) sprite(out, w, letter_gfx[k], bx + 336 + 17 * k, 179);
+        for (k = 0; k < 4; k++) if (got[k]) sprite(out, w, letter_gfx[k], bx + 336 + 17 * k, 179, color);
     }
 }
