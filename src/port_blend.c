@@ -37,10 +37,14 @@ typedef struct {
     uint64_t hash;
     uint32_t w, h;
     ArtAxis x, y;
+    uint32_t next_free;
+    int marked;
 } SampleBlock;
 /* IDs stay valid in display pages, snapshots and cached sprites. */
 static SampleBlock *quads;
 static uint32_t *quad_table, quad_count, quad_capacity;
+static uint32_t free_quad, live_quads;
+static int collect_samples;
 
 static uint32_t quad_id(ArtPixel pixel) { return (uint32_t)(pixel >> 32) & 0xffffffu; }
 
@@ -89,7 +93,7 @@ static uint64_t common_axis(unsigned a, unsigned b)
 
 static uint32_t intern_samples(const ArtPixel *samples, ArtAxis x, ArtAxis y)
 {
-    SampleBlock q;
+    SampleBlock q = {0};
     size_t i, count;
     uint32_t slot;
     q.samples = (ArtPixel *)samples;
@@ -102,15 +106,19 @@ static uint32_t intern_samples(const ArtPixel *samples, ArtAxis x, ArtAxis y)
     if (!quad_capacity && !grow_quads()) return 0;
     slot = quad_slot(&q, quad_table, quad_capacity * 2 - 1);
     if (quad_table[slot]) return quad_table[slot];
-    if (quad_count == quad_capacity) {
+    if (!free_quad && quad_count == quad_capacity) {
         if (!grow_quads()) return 0;
         slot = quad_slot(&q, quad_table, quad_capacity * 2 - 1);
     }
     q.samples = (ArtPixel *)malloc(count * sizeof *q.samples);
     if (!q.samples) return 0;
     memcpy(q.samples, samples, count * sizeof *q.samples);
-    quads[quad_count] = q;
-    return quad_table[slot] = ++quad_count;
+    uint32_t id = free_quad ? free_quad : ++quad_count;
+    if (free_quad) free_quad = quads[id - 1].next_free;
+    quads[id - 1] = q;
+    live_quads++;
+    collect_samples = 1;
+    return quad_table[slot] = id;
 }
 
 ArtPixel art_sample_span(const ArtPixel *samples, ArtAxis x, ArtAxis y, int slot)
@@ -130,7 +138,7 @@ ArtPixel art_sample_span(const ArtPixel *samples, ArtAxis x, ArtAxis y, int slot
     return (ArtPixel)a << 56 | (ArtPixel)id << 32 | QUAD_TAG | (unsigned)slot;
 }
 
-int art_has_hires(void) { return quad_count != 0; }
+int art_has_hires(void) { return live_quads != 0; }
 
 ArtPixel art_flip_y(ArtPixel pixel)
 {
@@ -237,28 +245,65 @@ static uint32_t intern(ArtPixel front, ArtPixel back)
     return id;
 }
 
+static void mark_samples(ArtPixel pixel)
+{
+    if (pixel & QUAD_TAG) quads[quad_id(pixel) - 1].marked = 1;
+}
+
 void art_mark_blends(const ArtPixel *pixels, size_t count)
 {
     size_t i;
     for (i = 0; i < count; i++) {
         uint32_t id = blend_id(pixels[i]);
+        mark_samples(pixels[i]);
         while (id && !blends[id].marked) {
+            mark_samples(blends[id].front);
+            mark_samples(blends[id].back);
             blends[id].marked = 1;
             id = blend_id(blends[id].back);
         }
     }
 }
 
+void art_release_samples(void)
+{
+    if (live_quads) collect_samples = 1;
+}
+
 void art_collect_blends(void)
 {
     uint32_t id;
-    if (new_blends < 8192) return;
+    if (new_blends < 8192 && !collect_samples) return;
     new_blends = 0;
+    collect_samples = 0;
+    art_mark_resources();
     art_mark_blends(art_vram, ART_VRAM_PIXELS);
     art_mark_blends(art_latch, 8);
     port_state_mark_blends();
     port_menu_mark_blends();
-    memset(buckets, 0, capacity * sizeof *buckets);
+    if (quad_capacity) {
+        memset(quad_table, 0, (size_t)quad_capacity * 2 * sizeof *quad_table);
+        free_quad = live_quads = 0;
+        for (id = quad_count; id; id--) {
+            SampleBlock *q = &quads[id - 1];
+            if (q->marked) {
+                q->marked = 0;
+                quad_table[quad_slot(q, quad_table, quad_capacity * 2 - 1)] = id;
+                live_quads++;
+            } else {
+                free(q->samples);
+                q->samples = NULL;
+                q->next_free = free_quad;
+                free_quad = id;
+            }
+        }
+    }
+    if (!live_quads) {
+        free(quads); free(quad_table);
+        quads = NULL; quad_table = NULL;
+        free_quad = quad_count = quad_capacity = 0;
+    }
+    if (capacity) memset(buckets, 0, capacity * sizeof *buckets);
     recycled = 0;
     for (id = used; id; id--) {
         Blend *b = &blends[id];

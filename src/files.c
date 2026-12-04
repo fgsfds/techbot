@@ -93,6 +93,7 @@ static uint8_t *load_screen(const char *name, int index)
 {
     FILE *f;
     uint8_t *b = (uint8_t *)calloc(1, 0x7D01);
+    if (art_screens[index]) art_release_samples();
     free(art_screens[index]);
     art_screens[index] = NULL;
     if (!b || art_picture_planes(name, b, &art_screens[index])) return b;

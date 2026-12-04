@@ -63,12 +63,22 @@ typedef struct {
 static SpriteArt sprites[16];    /* the 16 sprite and glyph banks in load_graphics */
 static int sprite_count;
 
+void art_mark_resources(void)
+{
+    int i;
+    for (i = 0; i < sprite_count; i++)
+        art_mark_blends(sprites[i].pixels, (size_t)sprites[i].bytes / 5 * 8);
+    for (i = 0; i < 5; i++)
+        if (art_screens[i]) art_mark_blends(art_screens[i], 320 * 200);
+}
+
 void art_reset_resources(void)
 {
     int i;
     for (i = 0; i < sprite_count; i++) free(sprites[i].pixels);
     for (i = 0; i < 5; i++) { free(art_screens[i]); art_screens[i] = NULL; }
     sprite_count = 0;
+    art_release_samples();
     if (art_has_color) {
         memset(art_vram, 0, sizeof art_vram);
         memset(art_latch, 0, sizeof art_latch);

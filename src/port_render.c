@@ -427,12 +427,13 @@ static ArtPixel backdrop_pixel(uint16_t cache, int px, int py)
     return dl_tile_pixel((uint16_t)(cache + (((by >> 4) * 13 + (bx >> 4)) << 5)), bx & 15, by & 15, view_color);
 }
 
-void dl_backdrop(ArtPixel *out, int color)
+void dl_backdrop(ArtPixel *out, int color, int which)
 {
+    uint16_t cache = which ? 0x8100 : 0x4000;
     int x, y;
     for (y = 0; y < WIN_H; y++)
         for (x = 0; x < WIN_W; x++)
-            out[y * WIN_W + x] = dl_tile_pixel((uint16_t)(0x4000 + (((y >> 4) * 13 + (x >> 4)) << 5)), x & 15, y & 15, color);
+            out[y * WIN_W + x] = dl_tile_pixel((uint16_t)(cache + (((y >> 4) * 13 + (x >> 4)) << 5)), x & 15, y & 15, color);
 }
 
 static void draw_map(const Frame *f, int cx, int cy)

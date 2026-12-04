@@ -337,6 +337,7 @@ void load_level_backdrops(int level)
         snprintf(art_backdrop_names[k], sizeof art_backdrop_names[k], "%s", bn);
     }
     art_backdrop_stage = level;
+    art_release_samples();
 }
 
 void reload_level_backdrops(void)

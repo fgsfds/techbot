@@ -38,6 +38,8 @@ int art_has_hires(void);
 void art_present(ArtPixel *out, int page, int color);
 void art_clear_legacy_state(void);
 void art_collect_blends(void);
+void art_mark_resources(void);
+void art_release_samples(void);  /* collect retired sample blocks at the next frame boundary */
 void art_mark_blends(const ArtPixel *pixels, size_t count);
 void port_state_mark_blends(void);
 void port_menu_mark_blends(void);
@@ -434,7 +436,7 @@ int  dl_render_color(double alpha, ArtPixel *out, int color);
  * (the caller then overlays the original view from EGA memory). */
 ArtPixel dl_tile_pixel(uint16_t off, int x, int y, int color);
 /* the level backdrop as 208x160 indices (cache 4000h), for stretching */
-void dl_backdrop(ArtPixel *out, int color);
+void dl_backdrop(ArtPixel *out, int color, int which);
 int  dl_compose_wide(double alpha, int overlay, uint8_t *out, int w);
 int  dl_compose_wide_color(double alpha, int overlay, ArtPixel *out, int w, int color);
 int  dl_active(void);

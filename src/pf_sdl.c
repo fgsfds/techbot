@@ -485,6 +485,8 @@ static const Art *bd_art[2];        /* this frame's backdrop replacements (or NU
 static const Art *pic_art;          /* full-screen picture replacement being shown  */
 static SDL_Texture *mask_tex[2], *bd_layer[2];
 static int bd_layer_w, bd_layer_h;
+static SDL_Texture *second_native;
+static SDL_Rect second_src;
 
 static SDL_Texture *art_texture(ArtTex *x, const Art *a)
 {
@@ -536,9 +538,10 @@ static void draw_backdrops(const SDL_Rect *bd, int w, const ArtPixel *frame, SDL
     t[0] = primary;
     if (t[0]) s[0] = cover_src(bd_art[0], area);
     else { t[0] = bdtex; s[0] = *native_src; }
-    t[1] = dl_ext_bd2 && bd_art[1] ? art_texture(&at_bd[1], bd_art[1]) : NULL;
+    t[1] = NULL;
+    if (dl_ext_bd2) t[1] = bd_art[1] ? art_texture(&at_bd[1], bd_art[1]) : second_native;
     if (!t[1]) { SDL_RenderCopy(ren, t[0], &s[0], bd); return; }
-    s[1] = cover_src(bd_art[1], area);
+    s[1] = bd_art[1] ? cover_src(bd_art[1], area) : second_src;
     /* masks: white where each backdrop shows, black elsewhere */
     for (k = 0; k < 2; k++) {
         if (!mask_tex[k]) {
@@ -833,6 +836,31 @@ static void show_frame(const ArtPixel *frame, int w, const ArtPixel *backdrop)
 
 /* widescreen picture (composed by port_render.c), shown with the stretched backdrop */
 
+/* Scale the second backdrop once across the play area. Replaying a source
+ * span at each logical column repeats its texels when that column stretches. */
+static int prepare_second_backdrop(int w, int color)
+{
+    static ArtPixel pixels[208 * 160];
+    SDL_RendererInfo info = {0};
+    Layout L;
+    uint32_t palette[16];
+    int sx = 1, sy = 1, x, y, pw, ph, i;
+    int sharp = cfg.scaling == SCALE_SHARP && sharp_ok;
+    if (bd_art[1]) return art_texture(&at_bd[1], bd_art[1]) != NULL;
+    if (!color || !art_has_hires() || !SDL_RenderTargetSupported(ren)) return 0;
+    dl_backdrop(pixels, 1, 1);
+    art_frame_density(pixels, 208 * 160, &sx, &sy);
+    if (sx == 1 && sy == 1) return 0;
+    L = layout(w);
+    play_rect(w, &x, &y, &pw, &ph);
+    SDL_GetRendererInfo(ren, &info);
+    second_src.w = sample_extent(208, sx, (int)(pw * L.px + 0.5), info.max_texture_width, sharp);
+    second_src.h = sample_extent(160, sy, (int)(ph * L.py + 0.5), info.max_texture_height, sharp);
+    if (!ensure_stream_size(&second_native, second_src.w, second_src.h, SDL_BLENDMODE_NONE)) return 0;
+    for (i = 0; i < 16; i++) palette[i] = 0xFF000000u | ega_rgb(ega_palette[i]);
+    return upload_frame(second_native, pixels, 208, 160, second_src, palette);
+}
+
 static int compose_wide(double alpha, int overlay)
 {
     static ArtPixel out[MAX_W * 200], bd[208 * 160];
@@ -843,10 +871,10 @@ static int compose_wide(double alpha, int overlay)
     /* replacement backdrops for this level (widescreen/DROPn.DNx.png) */
     bd_art[0] = art_get(art_backdrop_name(0), ART_BACKDROP);
     bd_art[1] = art_get(art_backdrop_name(1), ART_BACKDROP);
-    dl_ext_bd2 = bd_art[1] != NULL;
+    dl_ext_bd2 = prepare_second_backdrop(w, color);
     if (!dl_compose_wide_color(alpha, overlay, out, w, color)) return 0;
     out_w = w;
-    dl_backdrop(bd, color);
+    dl_backdrop(bd, color, 0);
     show_frame(out, w, bd);
     return 1;
 }
@@ -1265,6 +1293,7 @@ void pf_sdl_play_begin(SDL_Window *w, SDL_Renderer *r)
     if (ren != r) {
         if (tex) SDL_DestroyTexture(tex);
         if (bdtex) SDL_DestroyTexture(bdtex);
+        if (second_native) { SDL_DestroyTexture(second_native); second_native = NULL; }
         win = w; ren = r;
         tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, MAX_W * 2, 400);
         bdtex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, 416, 320);

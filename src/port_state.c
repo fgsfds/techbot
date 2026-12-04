@@ -99,6 +99,7 @@ void port_state_free(PortState *s)
         if (*root == s) { *root = s->next_color_root; break; }
     }
     free(s->globals); free(s->arena); free(s->planes); free(s->spent);
+    if (s->has_color) art_release_samples();
     free(s->colors);
     free(s);
 }

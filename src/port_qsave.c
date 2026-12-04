@@ -223,7 +223,10 @@ int port_quickload(void)
         off = (size_t)(demo_user - heap_arena);
         memcpy(heap_arena, arena, (size_t)(font_gfx - heap_arena));
         memcpy(demo_user, arena + off, heap_arena_size - off);
-        if (art_has_color) art_clear_legacy_state();
+        if (art_has_color) {
+            art_clear_legacy_state();
+            art_release_samples();
+        }
         if (colors) {
             memcpy(art_vram, colors, ART_DISPLAY_PIXELS * sizeof *colors);
             memcpy(art_latch, color_latch, sizeof art_latch);
